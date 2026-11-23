@@ -1,0 +1,7 @@
+# 运行时依赖（Python 3.10+）
+# 抓取与报告渲染
+requests>=2.31.0
+
+# HTML 解析；本机装不上时的降级方案是 github-daily/vendor/bs4（极简实现，
+# 只覆盖本项目用到的 5 个选择器），run_daily.py 会自动把它加进 PYTHONPATH。
+beautifulsoup4>=4.12.0

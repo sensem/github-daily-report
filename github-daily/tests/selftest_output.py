@@ -151,6 +151,21 @@ for period in ("daily", "weekly", "monthly"):
         order_ok = False
 checks.append(("各板块新进榜/重回榜已置前", order_ok))
 
+# 日榜卡片的期星口径：有历史基线时用「近N日」，不再是 GitHub 的「今日 +N」
+daily_sec = _section(h, "daily")
+daily_cards = re.findall(r'<li class="card">.*?</li>', daily_sec, re.S)
+recent_spans = re.findall(r'<span class="period-up"[^>]*>(.*?)</span>', daily_sec, re.S)
+recent_ok = True
+if daily_cards:
+    recent_ok = bool(recent_spans) and all(
+        "近" in s or "今日" in s for s in recent_spans)
+    if not any("近" in s for s in recent_spans):
+        recent_ok = False
+checks.append(("日榜卡片显示近N日新增（含基线标注）",
+               recent_ok and ('title="对比 ' in daily_sec or not daily_cards)))
+checks.append(("周榜/月榜仍保持 GitHub 的周月口径",
+               "本周 +" in _section(h, "weekly") or "本月 +" in _section(h, "monthly")))
+
 # 关注名单：☆ 按钮、已关注徽标、板块末尾的更新说明（含建议文字）
 watchlist = json.loads((base / "data" / "watchlist.json").read_text(encoding="utf-8"))
 watched = set(watchlist.get("repos", {}))
@@ -171,6 +186,27 @@ if watched:
     notes = {k: (v or {}).get("note") for k, v in watchlist.get("repos", {}).items()}
     missing_notes = [k for k in watched if k in all_keys and not notes.get(k)]
     checks.append(("关注项目的建议说明已填写", not missing_notes))
+    # 「这段时间更新了什么」：写了的必须出现在报告里，且日期是当天
+    changes = {k: ((v or {}).get("changes") or "").strip()
+               for k, v in watchlist.get("repos", {}).items()}
+    want = [(k, c) for k, c in changes.items() if c and k in all_keys]
+    rendered = all(c[:24] in h for _, c in want) if want else True
+    checks.append(("关注项目的更新说明已渲染（%d 条）" % len(want), rendered))
+    stale_changes = [k for k, _c in want
+                     if (watchlist["repos"].get(k) or {}).get("changes_date") != cur_date]
+    checks.append(("更新说明标注了日期且为当天", not stale_changes))
+    # 每条关注动态都要有一句「是什么」，避免只看名字想不起来
+    ann_all = json.loads((base / "data" / "annotations.json").read_text(encoding="utf-8"))
+    ann_intro = {k: (v or {}).get("intro") for k, v in ann_all.get("repos", {}).items()}
+    watch_li = re.findall(r"<div class=\"watch\">.*?</ul>", h, re.S)
+    missing_what = []
+    for block in watch_li:
+        for li in re.findall(r"<li>(.*?)</li>", block, re.S):
+            m = re.search(r'github\.com/([^"]+)"', li)
+            key = m.group(1) if m else ""
+            if ann_intro.get(key) and "<b>是什么：</b>" not in li:
+                missing_what.append(key)
+    checks.append(("关注项目都带一句「是什么」说明", not missing_what))
 else:
     checks.append(("无关注项目时不渲染更新说明", '<div class="watch">' not in h))
 

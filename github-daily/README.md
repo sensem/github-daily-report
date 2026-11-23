@@ -1,8 +1,8 @@
 # GitHub 趋势日报 · 每日任务
 
-把 `github-trending-daily` 这个 skill 变成每个工作日 08:00 自动跑一次的日报任务，并把「与上一次的差异」放进日报和对话里。
+把 GitHub Trending 变成每个工作日 08:00 自动跑一次的日报任务，并把「与上一次的差异」放进日报和对话里。
 
-skill 本身保持原样（`../github-trending-daily/`，4 个文件未改动一行），所有适配都放在本目录。
+渲染层是上游脚本的**分支**（`render/`），已按本地需求改过；上游原始副本留在 `../github-trending-daily/` 只作参考，运行时不读它。
 
 ---
 
@@ -10,14 +10,21 @@ skill 本身保持原样（`../github-trending-daily/`，4 个文件未改动一
 
 ```
 github-daily/
+├── render/                 渲染层（上游分支，可自由改）
+│   ├── fetch_trending.py   抓取日/周/月榜（url 已在源头拼对，星数支持 k/m 缩写）
+│   ├── build_report.py     渲染 HTML：卡片两行版式、近N日新增、转义、黑名单/关注/差异/同步区块
+│   └── assets/
+│       └── report_template.html   版式与全部 CSS/JS（改样式只改这里）
+├── requirements.txt        运行时依赖
 ├── scripts/
-│   └── run_daily.py        抓取 → 修 url → 渲染 → 差异对比（唯一入口）
-├── vendor/bs4/             内置最小 BeautifulSoup（本机装不了 bs4，仅供 skill 脚本解析用）
+│   └── run_daily.py        编排：抓取 → 派生数据 → 渲染 → 差异 → 名单 → 发布
+├── vendor/bs4/             内置最小 BeautifulSoup（本机装不了 bs4）
 ├── data/
 │   ├── annotations.json    注解缓存（owner/name → intro/tags），跨天累积、只增不减
 │   ├── blacklist.json      黑名单（被屏蔽的仓库不再显示卡片）
 │   ├── watchlist.json      关注名单（关注的项目上榜时给出更新说明 + 建议）
 │   ├── watch_facts.json    关注项目的更新事实缓存（当天复用，避免重复打 API）
+│   ├── render_context.json 交给渲染层的完整上下文（快照 + 名单 + 统计 + 差异）
 │   ├── last_raw.json       最近一次抓取结果，同时是下一次的对比基线
 │   ├── snapshots/          每次运行的存档（YYYYMMDD-HHMMSS.json）
 │   ├── diff/               差异：<日期>.md、latest.md、latest.html、latest.json
@@ -26,8 +33,29 @@ github-daily/
 │   └── latest.html         最新日报固定路径，直接打开就能看
 └── tests/
     ├── selftest_diff.py    差异算法自测（构造数据，验证四类变化都能识别）
-    └── selftest_output.py  交付自检（链接、注解完整性、写作规范、差异注入）
+    └── selftest_output.py  交付自检（结构、链接、注解、写作规范、差异注入等 41 项）
 ```
+
+## 渲染层改了什么
+
+| 改动 | 原来（上游） | 现在 |
+| --- | --- | --- |
+| url 拼接 | `BASE + href` 拼成 `github.com/trending/o/r`（404），下游再修正 | 源头拼 `github.com/o/r` |
+| 星数解析 | 只认 `1,234`，遇到 `1.2k` 会算成 12 | 支持 `k/m` 缩写 |
+| 卡片版式 | 项目名和语言同一行 | 名字独占第一行，`card-sub` 第二行放语言/按钮 |
+| 期星口径 | 固定用 GitHub 的「今日/本周/本月」 | 日榜优先用 `star_3d` 渲染「近N日 +X」，周/月榜保持 GitHub 口径 |
+| 文案转义 | intro / takeaway / lead 原样插入 | 统一 `html.escape` |
+
+`run_daily.py` 不再做 HTML 字符串手术，只负责：抓取 → 算派生数据（`star_3d` 等）→ 组装 `render_context.json` → 调渲染层 → 发布。徽标、☆/× 按钮、黑名单折叠、关注动态、差异区块、名单同步都由渲染层一次出页面。
+
+## 依赖
+
+```bash
+python -m pip install -r github-daily\requirements.txt
+```
+
+- `requests`：抓取 + GitHub API
+- `beautifulsoup4`：解析 Trending 页面；装不上时 `run_daily.py` 会自动把 `vendor/bs4`（极简实现，只覆盖用到的 5 个选择器）加进子进程的 `PYTHONPATH`
 
 ## 三条命令
 
@@ -63,6 +91,18 @@ python github-daily\scripts\run_daily.py --list-watched
 所以当天真正的新项目永远在板块最前面，往下才是常客。组内仍按原榜单名次排，不会打乱相对顺序。
 
 卡片版式：**第一行只有项目名**；第二行是徽标（新进榜/重回榜/已关注）、语言标签、☆ / × 按钮；再往下依次是简介、技术标签、星数与累计上榜次数。
+
+### 卡片上的星数口径
+
+| 数字 | 来源 | 窗口 |
+| --- | --- | --- |
+| **近3日 +N**（日榜卡片） | 本地快照相减：当前总星 − 3 天前那次抓取的总星 | 取离「今天−3 天」最近的一次快照，实际 2–4 天时仍标「近3日」（`title` 里写明基线日期） |
+| 本周 +N / 本月 +N（周/月榜卡片） | GitHub Trending 页面文案原样 | GitHub 自己的 7 / 30 天滚动统计 |
+| `12,345 星` | 页面 `/stargazers` 链接文本 | 抓取那一刻的总星数 |
+
+日榜改成「近3日」是为了压掉单日波动：一个项目某天暴涨或某天几乎不动，三天窗口更能看出真实热度。今天才首次进榜、没有基线的项目，仍显示 GitHub 的「今日 +N」，并用 `title` 说明原因。
+
+> 注意：差异模块里的「星数 +N」是**两次运行之间**的差（周一就是三天累计），和卡片上的「近3日」在基线不同时会不一样——前者对比上次运行，后者对比三天前那天。
 
 ## 黑名单
 
@@ -110,6 +150,17 @@ python github-daily\scripts\local_server.py --port 8790
 2. `python github-daily\scripts\run_daily.py --watch owner/name`
 3. 直接告诉我「关注 xxx」。
 
+### 每条关注动态包含什么
+
+从上到下四层，先解决「这名字是啥」再谈更新：
+
+| 行 | 内容 | 来源 |
+| --- | --- | --- |
+| 项目名 + 胶囊 | 上次上榜、星数变化、提交数、最近推送、最新版本 | 本地快照 + GitHub API |
+| **是什么** | 一句话说明这个项目做什么、给谁用 | `annotations.json` 的 `intro`；没有注解时退回 GitHub 仓库简介（截 140 字） |
+| 建议 | 这段时间有没有重大更新、值不值得看 | `watchlist.json` 的 `note` |
+| 这段时间更新 | 新版本具体改了什么（2–3 句） | `watchlist.json` 的 `changes`；缺失时退回版本说明摘录 |
+
 ### 更新事实从哪来
 
 脚本只对**当天在榜**的关注项目取两类事实：
@@ -117,20 +168,29 @@ python github-daily\scripts\local_server.py --port 8790
 | 来源 | 指标 |
 | --- | --- |
 | 本地历史快照（不联网） | 上次上榜日期、距今天数、期间星数变化 |
-| GitHub API（失败可降级） | 最近推送时间、自上次上榜以来的提交数、最新 release、是否归档、issue 数 |
+| GitHub API（失败可降级） | 最近推送时间、自上次上榜以来的提交数与前 15 条标题、最新 release（含版本说明正文）、是否归档、issue 数 |
 
-API 用公开接口（无 token 时 60 次/小时），支持环境变量 `GITHUB_TOKEN` / `GH_TOKEN` 提额；同一份数据当天重渲染直接读 `watch_facts.json` 缓存，不重复调用。取不到时区块里标「更新详情获取失败」，仍显示本地事实。
+API 优先用环境变量 `GITHUB_TOKEN` / `GH_TOKEN`；没设的时候自动读本目录下 `<项目>/.github-token-write.txt`（gitignore）里的 token。都没有就退回匿名额度（60 次/小时），撞限流时区块里标「更新详情获取失败」，仍显示本地事实。同一份数据当天重渲染直接读 `watch_facts.json` 缓存，不重复调用。
 
-### 建议说明
+### 建议说明与「这段时间更新了什么」
 
-事实由脚本给，**判断由 Agent 写**：`watchlist.json` 里每个仓库有一个 `note` 字段，每天依据上面的事实写 1–2 句「有没有重大更新、值不值得看」，例如：
+事实由脚本给，**判断由 Agent 写**：`watchlist.json` 里每个仓库有两个字段：
 
 ```json
-{"repos": {"anthropics/skills": {
-  "since": "2026-11-16",
-  "note": "3 天里只有 1 次提交、没发新版本，星数涨 1,680 更像是榜单回流；除非你在等它的技能模板，否则不用专门看。"
+{"repos": {"mvanhorn/last30days-skill": {
+  "since": "2026-11-17",
+  "note": "3 天涨 1,915 星、22 次提交，版本从 v4.3.2 跳到 v4.6.0；有实质迭代，值得看版本说明。",
+  "note_date": "2026-11-23",
+  "changes": "v4.6.0 补齐了 TikTok 和 Instagram 的评论抓取：只对报告里保留下来的帖子花评论额度……",
+  "changes_date": "2026-11-23"
 }}}
 ```
+
+- `note`（1–2 句）：有没有重大更新、值不值得看
+- `changes`（2–3 句）：**这段时间到底改了什么**，风格与豆腐块的简介一致；只在窗口内确实发了新版本时才写
+- 日期字段不是当天时，报告里会标「（写于 X，今日未复核）」
+
+没写 `changes` 也不会空着：脚本会从版本说明正文里挑最多 3 条要点，以「版本说明摘录」的形式兜底——但**只认这个窗口内发布的新版本**（`release.published_at >= 上次上榜日期`），旧版本的说明不会被当成这段时间的更新。
 
 未填写时区块显示「建议待补」并打印待补清单，补完跑 `--no-fetch` 即可刷新。
 

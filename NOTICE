@@ -4,17 +4,19 @@ Copyright 2026 sensem
 This product includes material from a third party:
 
   github-trending-daily/
+  github-daily/render/
   Source: https://github.com/zhuweijun1003-source/zhuwj-skills
           (directory "github-trending-daily")
   Author: zhuweijun1003-source
   License: NONE DECLARED by the original author
 
-The files under github-trending-daily/ are redistributed unmodified
-(byte-identical to upstream, blob SHAs match) for study and reference.
-They are NOT covered by this repository's Apache License 2.0.
-If you intend to redistribute them, obtain permission from the original
-author first.
+  - github-trending-daily/ 是上游文件的逐字节副本（blob SHA 与上游一致），未做修改。
+  - github-daily/render/ 是上游脚本的修改版：修了仓库链接拼接、增加了 k/m 星数解析、
+    改了卡片版式并加入 star_3d 渲染，页面组装逻辑迁到了 build_report.py。
+    这些修改由本项目完成，但原始代码的权利仍归上游作者。
 
-All other content in this repository (the github-daily/ harness and the
-top-level documentation) is licensed under the Apache License, Version 2.0.
-See the LICENSE file.
+  这两部分均不在本仓库 Apache License 2.0 的授权范围内。
+  如需再分发，请先取得原作者授权。
+
+其余内容（github-daily/ 下的编排脚本、本地服务、自检与文档）采用 Apache License 2.0，
+详见 LICENSE。

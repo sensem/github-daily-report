@@ -2,11 +2,12 @@
 # -*- coding: utf-8 -*-
 """GitHub Trending 每日任务执行器。
 
-做四件事：
-  1. 调用 skill 原始脚本 fetch_trending.py 抓取日/周/月榜（不改动 skill 文件）
-  2. 修正 skill 已知的 url 拼接缺陷（https://github.com/trending/x/y -> https://github.com/x/y）
-  3. 用累积的注解缓存 + skill 原始模板渲染日报 HTML（缺注解自动降级为「待补」）
+渲染层在 render/（上游脚本的分支，可自由修改）；这里只做编排：
+  1. 调用 render/fetch_trending.py 抓取日/周/月榜（url 已在源头拼对）
+  2. 算出「近N日新增」等派生数据，写进 render_input.json 交给渲染层
+  3. 调用 render/build_report.py 渲染日报 HTML（缺注解自动降级为「待补」）
   4. 与「上一次运行」的抓取结果做差异对比，输出 md + 注入日报 HTML
+  5. 追加黑名单折叠、关注名单动态、名单同步区块，发布到输出目录
 
 用法:
     python run_daily.py                    # 抓取 + 渲染 + 差异（每日任务用这个）
@@ -15,6 +16,7 @@
 
 产物:
     data/last_raw.json            最近一次抓取的原始数据（下一次的对比基线）
+    data/render_input.json        交给渲染层的输入（含 star_3d 等派生字段）
     data/snapshots/*.json         每次运行的存档
     data/annotations.json         注解缓存（owner/name -> intro/tags），跨天累积
     data/diff/<日期>.md           当日差异（人读）
@@ -38,7 +40,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]          # github-daily/
 WORKSPACE = ROOT.parent                             # 工作区
-SKILL = WORKSPACE / "github-trending-daily"         # 被调用的 skill（保持原样）
+RENDER = ROOT / "render"                            # 我们自己的渲染层（上游分支，可自由改）
+LEGACY_SKILL = WORKSPACE / "github-trending-daily"  # 上游原始副本，只作参考
 VENDOR = ROOT / "vendor"                            # 内置最小 bs4（本机装不了 bs4）
 DATA = ROOT / "data"
 
@@ -74,7 +77,7 @@ def _dump(path, obj):
 
 
 def fix_urls(snap):
-    """补齐 skill 的 url 拼接缺陷：BASE 用了 trending 列表页而不是站点根。"""
+    """兼容旧快照：早期抓取把 url 拼成了 trending 列表页前缀，读历史时需要纠正。"""
     n = 0
     for period in snap.get("periods", {}).values():
         for repo in period.get("repos", []):
@@ -92,7 +95,7 @@ def fetch_snapshot(timeout_note=""):
         tmp.unlink()
     cmd = [
         sys.executable,
-        str(SKILL / "scripts" / "fetch_trending.py"),
+        str(RENDER / "fetch_trending.py"),
         "--out", str(tmp),
         "--periods", "daily,weekly,monthly",
     ]
@@ -106,8 +109,6 @@ def fetch_snapshot(timeout_note=""):
             "抓取失败：\n<stdout>\n%s\n<stderr>\n%s" % (proc.stdout, proc.stderr))
     snap = _load(tmp, {})
     tmp.unlink()
-    fixed = fix_urls(snap)
-    snap["_url_fixed"] = fixed
     return snap
 
 
@@ -304,13 +305,13 @@ def missing_annotations(snap, annotations):
 # 渲染
 # --------------------------------------------------------------------------
 
-def build_report(snap_path, annotations_path, out_path):
+def build_report(context_path, annotations_path, out_path):
     cmd = [
         sys.executable,
-        str(SKILL / "scripts" / "build_report.py"),
-        "--raw", str(snap_path),
+        str(RENDER / "build_report.py"),
+        "--context", str(context_path),
         "--annotations", str(annotations_path),
-        "--template", str(SKILL / "assets" / "report_template.html"),
+        "--template", str(RENDER / "assets" / "report_template.html"),
         "--out", str(out_path),
     ]
     env = dict(os.environ)
@@ -323,20 +324,10 @@ def build_report(snap_path, annotations_path, out_path):
     return proc.stdout.strip()
 
 
-BADGE_NEW = (
-    '<span style="flex:none;font-size:11px;font-weight:600;color:#0f6b5f;'
-    'background:#dff0e8;border:1px solid #a9d3c3;border-radius:20px;'
-    'padding:1px 8px;white-space:nowrap">新进榜</span>'
-)
-BADGE_BACK = (
-    '<span style="flex:none;font-size:11px;font-weight:600;color:#8a6d1f;'
-    'background:#f7f0dc;border:1px solid #ddd0a3;border-radius:20px;'
-    'padding:1px 8px;white-space:nowrap">重回榜</span>'
-)
+WATCH_FACTS_FILE = DATA / "watch_facts.json"
+GITHUB_API = "https://api.github.com"
 
-CARD_RE = re.compile(r'<li class="card">.*?</li>', re.S)
 
-# 本地按钮服务（报告里的 ☆ / × 通过它直接写名单）
 SERVER_FILE = ROOT / "scripts" / "local_server.py"
 SERVER_PORT = int(os.environ.get("GITHUB_DAILY_SERVER_PORT") or 8765)
 
@@ -484,202 +475,26 @@ def filter_diff(diff, blacklist):
     return out
 
 
-def _card_key(card):
-    m = re.search(r'<a class="repo" href="https://github\.com/([^"/]+)/([^"]+)"', card)
-    return "%s/%s" % (m.group(1), m.group(2)) if m else None
-
-
-def _stat_span(s):
-    return ('<span class="dim" style="color:#6b675f">上榜 '
-            '<b style="color:#0f6b5f">日%d · 周%d · 月%d</b></span>'
-            % (s["daily"], s["weekly"], s["monthly"]))
-
-
-EXT_STYLE = """<style id="daily-ext">
-.blk{flex:none;width:18px;height:18px;line-height:15px;border-radius:50%;border:1px solid #dcd6c8;
-background:#fff;color:#a39c8e;font-size:12px;cursor:pointer;padding:0;text-align:center;font-family:inherit}
-.blk:hover{border-color:#b04a2f;color:#b04a2f;background:#fdf3f0}
-.blocked{margin:12px 0 0;padding:6px 10px;border:1px dashed #ddd6c9;border-radius:8px;background:#faf8f3}
-.blocked summary{cursor:pointer;font-size:12.5px;color:#6b675f;list-style:none;outline:none}
-.blocked summary::-webkit-details-marker{display:none}
-.blocked summary:before{content:"\\25B8  ";color:#a39c8e}
-.blocked[open] summary:before{content:"\\25BE  "}
-.blocked ul{margin:6px 0 2px;padding-left:22px;font-size:12.5px;color:#6b675f;line-height:1.9;columns:2;column-gap:24px}
-.blocked a{color:#6b675f;text-decoration:none;border-bottom:1px dotted #cfc8b8}
-.blocked a:hover{color:#0f6b5f}
-@media(max-width:720px){.blocked ul{columns:1}}
-#dl-toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%) translateY(10px);background:#1c1a17;
-color:#f7f4ee;font-size:13px;padding:10px 16px;border-radius:22px;opacity:0;transition:.2s;pointer-events:none;
-max-width:80vw;z-index:99;box-shadow:0 6px 20px rgba(0,0,0,.18)}
-#dl-toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
-.wt{flex:none;width:18px;height:18px;line-height:15px;border-radius:50%;border:1px solid #dcd6c8;background:#fff;
-color:#b9a35f;font-size:12px;cursor:pointer;padding:0;text-align:center;font-family:inherit}
-.wt:hover{border-color:#c9a227;color:#a8860b;background:#fdf9ec}
-.watch{margin:12px 0 0;padding:10px 12px;border:1px solid #d9e2ef;border-radius:8px;background:#f5f8fd}
-.watch .wh{font-size:12.5px;font-weight:700;color:#2f4a6d;margin-bottom:6px}
-.watch ul{margin:0;padding-left:18px;font-size:13px;color:#35322d;line-height:1.7}
-.watch li{margin:0 0 8px}
-.watch li:last-child{margin-bottom:0}
-.watch a{color:#1c1a17;font-weight:600;text-decoration:none;border-bottom:1px dotted #c3cfdf}
-.watch a:hover{color:#0f6b5f}
-.watch .chips{color:#6b675f;font-size:12.5px;margin-left:6px}
-.watch .advice{margin:3px 0 0;color:#3f4a5a;font-size:12.5px}
-.watch .advice b{color:#2f4a6d}
-.sync{margin:28px 0 0;padding:12px 14px;border:1px dashed #d9cfb8;border-radius:8px;background:#fbf8f0}
-.sync-h{font-size:13px;font-weight:700;color:#6b5b2f;margin-bottom:4px}
-.sync-p{margin:0 0 9px;font-size:12.5px;color:#6b675f;line-height:1.7}
-.sync-btn{font-size:12.5px;padding:5px 14px;border-radius:20px;border:1px solid #c9a227;background:#fff;
-color:#8a6d1f;cursor:pointer;font-family:inherit}
-.sync-btn:hover{background:#fdf9ec}
-.sync-tip{margin-left:10px;font-size:12px;color:#8a8578}
-.card-head{display:block;margin:0}
-.card-sub{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0}
-.card-sub .sub-gap{flex:1}
-</style>"""
-
-EXT_SCRIPT = """<script id="daily-ext-js">
-(function(){
-  var KEY='github-daily-blacklist';
-  function load(){try{return JSON.parse(localStorage.getItem(KEY)||'[]')}catch(e){return[]}}
-  function save(a){try{localStorage.setItem(KEY,JSON.stringify(a))}catch(e){}}
-  var WKEY='github-daily-watch';
-  function loadW(){try{return JSON.parse(localStorage.getItem(WKEY)||'[]')}catch(e){return[]}}
-  function saveW(a){try{localStorage.setItem(WKEY,JSON.stringify(a))}catch(e){}}
-  function toast(m){var t=document.getElementById('dl-toast');if(!t){t=document.createElement('div');t.id='dl-toast';document.body.appendChild(t);}
-    t.textContent=m;t.className='show';clearTimeout(toast._t);toast._t=setTimeout(function(){t.className=''},4000);}
-  function copy(s){function fb(){var ta=document.createElement('textarea');ta.value=s;ta.style.position='fixed';ta.style.opacity='0';
-      document.body.appendChild(ta);ta.select();try{document.execCommand('copy')}catch(e){}ta.remove();}
-    if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(s).then(function(){},fb)}else{fb()}}
-  function secOf(el){while(el&&el.tagName!=='SECTION'){el=el.parentElement}return el}
-  function box(sec){var d=sec.querySelector('details.blocked');if(!d){d=document.createElement('details');
-      d.className='blocked';d.innerHTML='<summary></summary><ul></ul>';sec.appendChild(d)}return d}
-  function markBlocked(sec,repo){var d=box(sec),ul=d.querySelector('ul'),li=document.createElement('li'),
-      a=document.createElement('a');a.href='https://github.com/'+repo;a.target='_blank';a.rel='noopener';
-      a.textContent=repo;li.appendChild(a);ul.appendChild(li);
-      d.querySelector('summary').textContent='已屏蔽 '+ul.children.length+' 个仓库（点击展开，可在对话里解除）';}
-  function hide(card,repo){var sec=secOf(card);if(card.parentNode){card.parentNode.removeChild(card)}if(sec){markBlocked(sec,repo)}}
-  var SA='http://127.0.0.1:8765';
-  function send(type,repo){return fetch(SA+'/add',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({type:type,repo:repo})}).then(function(r){return r.ok}).catch(function(){return false});}
-  load().forEach(function(repo){Array.prototype.forEach.call(document.querySelectorAll('li.card'),function(card){
-      var a=card.querySelector('a.repo');if(!a)return;
-      if(a.getAttribute('href').replace('https://github.com/','')===repo){hide(card,repo)}})});
-  document.addEventListener('click',function(e){
-    var b=e.target.closest?e.target.closest('button.blk'):null;if(!b)return;e.preventDefault();
-    var card=b.closest('li.card');if(!card)return;var repo=b.getAttribute('data-repo');if(!repo)return;
-    hide(card,repo);
-    send('block',repo).then(function(ok){
-      if(ok){toast('已加入黑名单并写入名单，明天起不再出现（刷新本页可见最新）');}
-      else{
-        /* 服务不在：只做本机临时隐藏 + 复制命令，不假装已经落盘 */
-        var arr=load();if(arr.indexOf(repo)<0){arr.push(repo);save(arr)}
-        copy('屏蔽 '+repo);
-        toast('已在页面隐藏：'+repo+'；本地服务未运行，已复制命令，粘贴到对话可永久屏蔽');}});});
-  document.addEventListener('click',function(e){
-    var b=e.target.closest?e.target.closest('button.wt'):null;if(!b)return;e.preventDefault();
-    var repo=b.getAttribute('data-repo');if(!repo)return;b.textContent='★';
-    send('watch',repo).then(function(ok){
-      if(ok){b.title='已加入关注名单';toast('已加入关注名单，下次上榜会附更新说明');}
-      else{var wa=loadW();if(wa.indexOf(repo)<0){wa.push(repo);saveW(wa)}
-        copy('关注 '+repo);b.title='已复制关注命令';
-        toast('已复制：关注 '+repo+'；本地服务未运行，粘贴到对话即可加入');}});});
-  // ---- 名单同步（跨设备）：嵌入名单 + 本机临时改动合在一起，一键复制 ----
-  function allLists(){
-    var bl=((window.__GD_LISTS__||{}).blacklist||[]).slice();
-    load().forEach(function(r){if(bl.indexOf(r)<0)bl.push(r)});
-    var wt=((window.__GD_LISTS__||{}).watch||[]).slice();
-    loadW().forEach(function(r){if(wt.indexOf(r)<0)wt.push(r)});
-    return {bl:bl,wt:wt};}
-  function refreshSync(){
-    var el=document.getElementById('gd-sync-info');if(!el)return;
-    var a=allLists();
-    el.textContent='当前名单：屏蔽 '+a.bl.length+' 个 · 关注 '+a.wt.length+' 个'
-      +'（服务不可用时本机点过的也会算进来）';}
-  var sb=document.getElementById('gd-sync-btn');
-  if(sb){sb.addEventListener('click',function(){
-    var a=allLists(),d=((window.__GD_LISTS__||{}).date)||'';
-    var txt='github-daily 名单同步'+(d?'（'+d+'）':'')+'\\n'
-      +'屏蔽：'+(a.bl.length?a.bl.join('、'):'无')+'\\n'
-      +'关注：'+(a.wt.length?a.wt.join('、'):'无');
-    copy(txt);toast('已复制名单同步清单，粘贴到对话即可在其他设备/日报上对齐');});}
-  refreshSync();
-})();
-</script>"""
-
-
-def inject_assets(content):
-    if 'id="daily-ext"' not in content:
-        content = content.replace("</head>", EXT_STYLE + "\n</head>", 1)
-    if 'id="daily-ext-js"' not in content:
-        content = content.replace("</body>", EXT_SCRIPT + "\n</body>", 1)
-    return content
-
-
-def inject_sync_block(content, blacklist, watchlist, day):
-    """页脚后面加「名单同步」区块：嵌入当前名单 + 一键复制，用于跨设备对齐。"""
-    if 'id="gd-sync"' in content:
-        return content
-    lists = {
-        "date": day,
-        "blacklist": sorted((blacklist or {}).get("repos", {})),
-        "watch": sorted((watchlist or {}).get("repos", {})),
-    }
-    payload = json.dumps(lists, ensure_ascii=False).replace("</", "<\\/")
-    block = (
-        '<script id="gd-lists">window.__GD_LISTS__ = ' + payload + ';</script>'
-        '<div class="sync" id="gd-sync">'
-        '<div class="sync-h">名单同步 · 跨设备</div>'
-        '<p class="sync-p" id="gd-sync-info">正在统计当前名单…</p>'
-        '<button type="button" class="sync-btn" id="gd-sync-btn">一键复制同步</button>'
-        '<span class="sync-tip">复制后粘贴到对话，我按清单在另一台设备/另一份日报上对齐</span>'
-        '</div>'
-    )
-    marker = "</footer>"
-    pos = content.find(marker)
-    if pos == -1:
-        return content
-    pos += len(marker)
-    return content[:pos] + "\n" + block + content[pos:]
-
-
-def _block_button(key):
-    owner, _, name = key.partition("/")
-    return ('<button class="blk" type="button" data-repo="%s" title="不想再看到它，加入黑名单">×</button>'
-            % html.escape(key))
-
-
-def _blocked_html(keys):
-    items = "".join(
-        '<li><a href="https://github.com/%s" target="_blank" rel="noopener">%s</a></li>'
-        % (html.escape(k), html.escape(k)) for k in keys)
-    return ('<details class="blocked"><summary>已屏蔽 %d 个仓库（点击展开，可在对话里解除）</summary>'
-            '<ul>%s</ul></details>' % (len(keys), items))
-
-
-# --------------------------------------------------------------------------
-# 关注名单：关注的项目再次上榜时，给出「这段时间有没有重大更新」的事实与建议
-# --------------------------------------------------------------------------
-
-BADGE_WATCH = (
-    '<span style="flex:none;font-size:11px;font-weight:600;color:#2f4a6d;'
-    'background:#e8eefa;border:1px solid #c3d2ec;border-radius:20px;'
-    'padding:1px 8px;white-space:nowrap">已关注</span>'
-)
-
-WATCH_FACTS_FILE = DATA / "watch_facts.json"
-GITHUB_API = "https://api.github.com"
-
-
-def _watch_button(key):
-    return ('<button class="wt" type="button" data-repo="%s" '
-            'title="加入关注名单：下次上榜时给出更新说明">☆</button>'
-            % html.escape(key))
+def _local_token():
+    """本地 token 文件（gitignore，不进仓库）作为环境变量之外的兜底，避免撞匿名限流。"""
+    for name in (".github-token-write.txt", ".github-token.txt", ".github-token-read.txt"):
+        path = DATA.parent / name
+        if not path.exists():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            continue
+        m = re.search(r"(github_pat_[A-Za-z0-9_]+|gh[pousr]_[A-Za-z0-9]{20,})", text)
+        if m:
+            return m.group(1)
+    return ""
 
 
 def _api_get(path, params=None, timeout=15):
     import requests
     headers = {"User-Agent": "github-daily-report", "Accept": "application/vnd.github+json"}
-    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or _local_token()
     if token:
         headers["Authorization"] = "Bearer " + token
     resp = requests.get(GITHUB_API + path, headers=headers, params=params, timeout=timeout)
@@ -689,6 +504,50 @@ def _api_get(path, params=None, timeout=15):
         raise RuntimeError("API 限流 HTTP %d" % resp.status_code)
     resp.raise_for_status()
     return resp.json()
+
+
+def recent_star_delta(history, snap, today, days=3):
+    """近 N 日新增星数：基线取离 (today-days) 最近的一次历史快照。
+
+    返回 {repo: {delta, window, base}}；window 是基线距今天数（工作日节奏下通常是 3~4 天）。
+    """
+    dates = sorted(d for d in history if d < today)
+    if not dates:
+        return {}
+    target = datetime.strptime(today, "%Y-%m-%d").date() - timedelta(days=days)
+
+    def dist(d):
+        dd = datetime.strptime(d, "%Y-%m-%d").date()
+        return (abs((dd - target).days), dd > target)
+
+    base_date = min(dates, key=dist)
+    window = (datetime.strptime(today, "%Y-%m-%d").date()
+              - datetime.strptime(base_date, "%Y-%m-%d").date()).days
+    if window > 7:
+        return {}
+    base = {}
+    for _p, k, r in _iter_keys(history[base_date]):
+        if isinstance(r.get("total_stars"), int):
+            base[k] = r["total_stars"]
+    out = {}
+    for _p, k, r in _iter_keys(snap):
+        now = r.get("total_stars")
+        if k in base and isinstance(now, int):
+            out[k] = {"delta": now - base[k], "window": window, "base": base_date}
+    return out
+
+
+def attach_star_3d(snap, recent, days=3):
+    """把近 N 日新增写进**日榜**快照的每个 repo，交给渲染层决定怎么显示。"""
+    n = 0
+    for repo in (snap.get("periods", {}).get("daily") or {}).get("repos", []):
+        key = "%s/%s" % (repo.get("owner"), repo.get("name"))
+        info = (recent or {}).get(key)
+        if not info:
+            continue
+        repo["star_3d"] = dict(info)
+        n += 1
+    return n
 
 
 def _local_watch_facts(repo, history, today, snap):
@@ -747,11 +606,17 @@ def collect_watch_facts(watchlist, snap, history, today):
             f["stars"] = meta.get("stargazers_count") or f.get("stars")
             f["open_issues"] = meta.get("open_issues_count")
             f["archived"] = bool(meta.get("archived"))
+            f["description"] = (meta.get("description") or "").strip()[:240]
             try:
                 rel = _api_get("/repos/%s/releases/latest" % repo)
                 if rel and rel.get("tag_name"):
                     f["release"] = {"tag": rel.get("tag_name"),
                                     "at": rel.get("published_at")}
+                    body = (rel.get("body") or "").strip()
+                    if body:
+                        if len(body) > 12000:
+                            body = body[:7000] + "\n...\n" + body[-5000:]
+                        f["release"]["body"] = body
             except Exception:
                 pass
             try:
@@ -759,6 +624,14 @@ def collect_watch_facts(watchlist, snap, history, today):
                                    {"since": since + "T00:00:00Z", "per_page": 100})
                 if isinstance(commits, list):
                     f["commits"] = len(commits)
+                    titles = []
+                    for c in commits[:15]:
+                        msg = ((c.get("commit") or {}).get("message") or "").strip()
+                        first = msg.splitlines()[0] if msg else ""
+                        if first:
+                            titles.append(first[:100])
+                    if titles:
+                        f["commit_titles"] = titles
             except Exception:
                 pass
         except Exception as exc:
@@ -766,157 +639,6 @@ def collect_watch_facts(watchlist, snap, history, today):
         facts[repo] = f
     _dump(WATCH_FACTS_FILE, {"date": today, "repos": facts})
     return facts
-
-
-def _watch_html(facts, watchlist):
-    if not facts:
-        return ""
-    repos_cfg = (watchlist or {}).get("repos", {})
-    items = []
-    for repo, f in facts.items():
-        chips = []
-        if f.get("last_seen"):
-            chips.append("上次上榜 %s（%d 天前）" % (f["last_seen"], f.get("gap") or 0))
-        else:
-            chips.append("首次上榜")
-        if isinstance(f.get("star_delta"), int):
-            chips.append("星 %+d" % f["star_delta"])
-        if f.get("commits") is not None:
-            span = ("自 %s " % f["commits_since"]) if f.get("commits_since") else ""
-            chips.append("%s提交 %s 次"
-                         % (span, "100+" if f["commits"] >= 100 else f["commits"]))
-        if f.get("pushed_at"):
-            chips.append("最近推送 %s" % f["pushed_at"][:10])
-        rel = f.get("release") or {}
-        if rel.get("tag"):
-            chips.append("最新版本 %s（%s）" % (rel["tag"], (rel.get("at") or "")[:10]))
-        if f.get("archived"):
-            chips.append("仓库已归档")
-        if f.get("api_error"):
-            chips.append("更新详情获取失败")
-        note = (repos_cfg.get(repo) or {}).get("note") or ""
-        advice = (html.escape(note) if note else
-                  "<i style='color:#8a6d1f'>建议待补：说明这段时间有哪些重大更新、值不值得看</i>")
-        items.append(
-            '<li><a href="https://github.com/%s" target="_blank" rel="noopener">%s</a>'
-            '<span class="chips">%s</span>'
-            '<p class="advice"><b>建议：</b>%s</p></li>'
-            % (html.escape(repo), html.escape(repo),
-               html.escape(" · ".join(chips)), advice))
-    return ('<div class="watch"><div class="wh">关注项目动态 · %d 个'
-            '（这段时间有没有值得注意的更新）</div><ul>%s</ul></div>'
-            % (len(facts), "".join(items)))
-
-
-def _decorate_card(card, key, added, first_time, stats, watched):
-    """项目名独占一行；徽标、语言、☆ / × 按钮放到下一行；meta 里补累计上榜。"""
-    head_start = card.find('<div class="card-head">')
-    head_close = card.find("</div>", head_start) if head_start != -1 else -1
-    if head_start != -1 and head_close != -1:
-        inner = card[head_start + len('<div class="card-head">'):head_close]
-        m = re.search(r'(<a class="repo".*?</a>)\s*(<span class="lang">.*?</span>)?',
-                      inner, re.S)
-        if m:
-            anchor, lang = m.group(1), (m.group(2) or "")
-            badges = ""
-            if key in added:
-                badges += BADGE_NEW if key in first_time else BADGE_BACK
-            if key in watched:
-                badges += BADGE_WATCH
-            sub = ('<div class="card-sub">' + badges + lang
-                   + '<span class="sub-gap"></span>'
-                   + _watch_button(key) + _block_button(key) + "</div>")
-            card = (card[:head_start] + '<div class="card-head">' + anchor + "</div>"
-                    + sub + card[head_close + len("</div>"):])
-
-    s = stats.get(key)
-    if s:
-        pos = card.find('<div class="meta">')
-        if pos != -1:
-            close = card.find("</div>", pos)
-            if close != -1:
-                card = card[:close] + _stat_span(s) + card[close:]
-    return card
-
-
-def decorate_sections(content, diff, prev_at, stats, first_time, blacklist,
-                      watchlist=None, watch_facts=None):
-    """按板块重排卡片、处理黑名单与关注名单。
-
-    - 新进榜排最前，其次是重回榜，其余保持原有名次顺序
-    - 黑名单里的仓库不出现卡片，只在板块末尾的折叠列表里留个名字
-    - 关注项目在榜时，板块末尾（已屏蔽列表之前）给出更新说明
-    """
-    blocked_keys = set((blacklist or {}).get("repos", {}))
-    watched_keys = set((watchlist or {}).get("repos", {}))
-    added_by_period = {}
-    if prev_at and diff:
-        for period in PERIODS:
-            added_by_period[period] = set((diff.get(period) or {}).get("added") or [])
-
-    for period in PERIODS:
-        added = added_by_period.get(period) or set()
-        start_marker = '<section class="sec" id="%s">' % period
-        start = content.find(start_marker)
-        if start == -1:
-            continue
-        end = content.find("</section>", start)
-        if end == -1:
-            continue
-        end += len("</section>")
-        chunk = content[start:end]
-        ul_start = chunk.find('<ul class="grid">')
-        if ul_start == -1:
-            continue
-        ul_end = chunk.find("</ul>", ul_start)
-        if ul_end == -1:
-            continue
-
-        inner = chunk[ul_start + len('<ul class="grid">'):ul_end]
-        kept, blocked, section_keys = [], [], set()
-        for card in CARD_RE.findall(inner):
-            key = _card_key(card)
-            if not key:
-                continue
-            section_keys.add(key)
-            if key in blocked_keys:
-                if key not in blocked:
-                    blocked.append(key)
-                continue
-            card = _decorate_card(card, key, added, first_time, stats, watched_keys)
-            order = 0 if key in first_time else (1 if key in added else 2)
-            kept.append((order, card))
-        kept.sort(key=lambda t: t[0])      # 稳定排序：组内保持原名次
-
-        watch_html = ""
-        if watch_facts:
-            mine = {k: v for k, v in watch_facts.items() if k in section_keys}
-            watch_html = _watch_html(mine, watchlist)
-
-        new_chunk = (chunk[:ul_start + len('<ul class="grid">')]
-                     + "\n" + "\n".join(c for _, c in kept) + "\n            "
-                     + "</ul>"
-                     + watch_html
-                     + (_blocked_html(blocked) if blocked else "")
-                     + chunk[ul_end + len("</ul>"):])
-        content = content[:start] + new_chunk + content[end:]
-    return content
-
-
-def inject_diff(report_path, diff_fragment):
-    content = report_path.read_text(encoding="utf-8")
-    if 'id="diff"' in content:      # 幂等：重渲染后不会叠加
-        start = content.index("<section class=\"sec\" id=\"diff\"")
-        end = content.index("</section>", start) + len("</section>")
-        content = content[:start] + diff_fragment + content[end:]
-    else:
-        marker = "<main>"
-        pos = content.find(marker)
-        if pos == -1:
-            raise RuntimeError("模板里没找到 <main>，无法注入差异区块")
-        pos += len(marker)
-        content = content[:pos] + "\n" + diff_fragment + content[pos:]
-    report_path.write_text(content, encoding="utf-8")
 
 
 def main():
@@ -1050,9 +772,11 @@ def main():
         for _period, key, _repo in _iter_keys(old):
             prior_keys.add(key)
     added_all = set()
+    added_by_period = {}
     if prev_at:
         for period in PERIODS:
-            added_all |= set((diff.get(period) or {}).get("added") or [])
+            added_by_period[period] = set((diff.get(period) or {}).get("added") or [])
+            added_all |= added_by_period[period]
     first_time = {k for k in added_all if k not in prior_keys}
 
     # 关注名单：只对今天在榜的关注项目取更新事实（有缓存则复用）
@@ -1069,23 +793,29 @@ def main():
     _dump(state_path, {"prev_at": prev_at, "cur_at": cur_at, "diff": raw_diff,
                        "missing": miss, "first_time": sorted(first_time)})
 
-    # 渲染
+    # 渲染：先把「近N日新增」等派生数据算进快照，再一次性交给渲染层
+    recent = recent_star_delta(history, snap, cur_date)
+    attach_star_3d(snap, recent)
+    context = {
+        "date": day,
+        "snap": snap,
+        "added": {p: sorted(v) for p, v in added_by_period.items()},
+        "first_time": sorted(first_time),
+        "stats": stats,
+        "blacklist": sorted((blacklist or {}).get("repos", {})),
+        "watchlist": watchlist or {},
+        "watch_facts": watch_facts or {},
+        "diff_html": fragment,
+    }
+    context_path = DATA / "render_context.json"
+    _dump(context_path, context)
+
     ann_path.parent.mkdir(parents=True, exist_ok=True)
     if not ann_path.exists():
         _dump(ann_path, {"summary": {}, "repos": {}})
     report = DATA / "reports" / ("%s.html" % day)
     report.parent.mkdir(parents=True, exist_ok=True)
-    build_report(last_path, ann_path, report)
-
-    content = report.read_text(encoding="utf-8")
-    decorated = decorate_sections(content, diff, prev_at, stats, first_time, blacklist,
-                                 watchlist, watch_facts)
-    decorated = inject_assets(decorated)
-    decorated = inject_sync_block(decorated, blacklist, watchlist, day)
-    if decorated != content:
-        report.write_text(decorated, encoding="utf-8")
-
-    inject_diff(report, fragment)
+    render_note = build_report(context_path, ann_path, report)
     shutil.copyfile(report, DATA / "latest.html")
 
     # 累计进榜统计表
@@ -1133,9 +863,10 @@ def main():
     if watch_facts:
         print("关注项目在榜 %d 个：%s" % (len(watch_facts), "、".join(watch_facts)))
         pending = [r for r in watch_facts
-                   if not ((watchlist["repos"].get(r) or {}).get("note"))]
+                   if not (watchlist["repos"].get(r) or {}).get("note")
+                   or (watchlist["repos"].get(r) or {}).get("note_date") != cur_date]
         if pending:
-            print("关注项目建议待补 %d 个（补 watchlist.json 的 note 后重跑 --no-fetch）：%s"
+            print("关注项目建议待复核 %d 个（写 note 和 note_date 后重跑 --no-fetch）：%s"
                   % (len(pending), "、".join(pending)))
     if blacklist["repos"]:
         print("黑名单：%d 个（不显示卡片，只在各板块末尾折叠列出）" % len(blacklist["repos"]))

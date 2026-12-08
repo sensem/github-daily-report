@@ -2,6 +2,8 @@
 
 把 GitHub Trending（日 / 周 / 月榜）抓下来，渲染成一份说人话的中文 HTML 日报，
 并加了一层「每日任务」：差异对比、累计进榜统计、黑名单 / 关注名单、本地按钮服务。
+日报末尾还有一块「拓展发现」，从 GitHub 之外补 7 个信息源（新项目、求贡献、PyPI/npm 下载量、
+Hacker News、Lobsters、Product Hunt、HelloGitHub），任何一个源挂了只影响自己那一格。
 
 ## 目录
 
@@ -12,6 +14,7 @@ github-daily/                         本项目主体
 │   ├── build_report.py                 版面：卡片、黑名单折叠、关注动态、差异、名单同步
 │   └── assets/report_template.html     版式与全部 CSS/JS
 ├── scripts/run_daily.py              编排：抓取 → 派生数据 → 渲染 → 发布
+├── scripts/discover.py               拓展发现：星数之外的 7 个信息源（可单独跑）
 ├── scripts/local_server.py           本地按钮服务（127.0.0.1:8765）
 ├── tests/                            自检（差异 8 项 / 交付 41 项）
 ├── vendor/bs4/                       无外网环境下的极简解析替身
@@ -30,6 +33,29 @@ python github-daily/scripts/run_daily.py --only-diff
 
 产物：`github-daily/data/latest.html`，并复制到 `<输出目录>/<日期>.html`
 （默认 `~/Desktop/日报/github`，可用 `--outdir` 或 `GITHUB_DAILY_OUTDIR` 覆盖）。
+
+## 拓展发现（星数之外）
+
+日报末尾的「拓展发现」由 `scripts/discover.py` 取数，`run_daily.py` 默认会调它，也可以单独跑：
+
+```bash
+python github-daily/scripts/discover.py --out github-daily/data/discover.json [--force]
+```
+
+| 模块 | 数据源 | 口径 |
+| --- | --- | --- |
+| 新项目速报 | GitHub 搜索 API | 近 30 天新建、500 星以上 |
+| 求贡献榜 | GitHub 搜索 API | help-wanted issue 多、1000 星以上，已归档的剔除 |
+| PyPI 下载量 | PyPI JSON + pypistats | 只认元数据里 GitHub 链接指回本仓库的包 |
+| npm 下载量 | npm registry API | 同上，只认 `repository` 指回本仓库的包 |
+| Hacker News | Algolia HN API | 近 3 天的 Show HN，60 分以上 |
+| Lobsters | `lobste.rs/hottest.json` | 按分数 |
+| Product Hunt | 官方 Atom feed | 最新 5 条 |
+| HelloGitHub | 官方 v1 API | 精选页第一页 |
+
+设计上刻意做了三件事：任何一个源失败只把该模块标成「暂时取不到」，不影响其它模块和整份日报；
+能认出 GitHub 仓库的条目照旧带 ☆ / ×（进关注名单 / 黑名单），纯外链条目只有 ×（写 `muted_links.json`）；
+已关注的项目不留在模块里，统一挪到页面末尾的「关注项目动态」。
 
 ## 相对上游改了什么
 

@@ -140,8 +140,6 @@ def build_card(r, annotations, period_label, period_key, added, first_time,
     badges = ""
     if key in added:
         badges += BADGE_NEW if key in first_time else BADGE_BACK
-    if key in watched:
-        badges += BADGE_WATCH
 
     lang = _esc(r.get("lang") or "—")
     repo_label = f"{_esc(r['owner'])}<span class=\"slash\">/</span>{_esc(r['name'])}"
@@ -209,7 +207,8 @@ def _release_excerpt(f, limit=3):
     return out
 
 
-def _watch_html(facts, watchlist, today, annotations):
+def _watch_html(facts, watchlist, today, annotations, appearances=None,
+                board_keys=None):
     if not facts:
         return ""
     ann = (annotations or {}).get("repos", {})
@@ -219,6 +218,8 @@ def _watch_html(facts, watchlist, today, annotations):
         chips = []
         if f.get("last_seen"):
             chips.append("上次上榜 %s（%d 天前）" % (f["last_seen"], f.get("gap") or 0))
+        elif board_keys is not None and repo not in board_keys:
+            chips.append("还没上过三榜")     # 只在拓展发现里出现过
         else:
             chips.append("首次上榜")
         if isinstance(f.get("star_delta"), int):
@@ -236,6 +237,11 @@ def _watch_html(facts, watchlist, today, annotations):
             chips.append("仓库已归档")
         if f.get("api_error"):
             chips.append("更新详情获取失败")
+
+        mods = (appearances or {}).get(repo) or []
+        mod_html = ('<div class="mods">出现在：%s</div>'
+                    % "".join('<span class="mod">%s</span>' % _esc(m) for m in mods)) \
+            if mods else ""
 
         entry = repos_cfg.get(repo) or {}
         note = entry.get("note") or ""
@@ -264,11 +270,12 @@ def _watch_html(facts, watchlist, today, annotations):
         what_html = ("<p class='what'><b>是什么：</b>%s</p>" % _esc(what)) if what else ""
 
         items.append(
-            '<li><a href="https://github.com/%s" target="_blank" rel="noopener">%s</a>'
+            '<li>%s<a href="https://github.com/%s" target="_blank" rel="noopener">%s</a>'
             '<span class="chips">%s</span>%s'
             '<p class="advice"><b>建议：</b>%s</p>%s</li>'
-            % (_esc(repo), _esc(repo), _esc(" · ".join(chips)), what_html, advice, block))
-    return ('<div class="watch"><div class="wh">关注项目动态 · %d 个'
+            % (mod_html, _esc(repo), _esc(repo), _esc(" · ".join(chips)),
+               what_html, advice, block))
+    return ('<div class="watch"><div class="wh">%d 个关注项目今天有出现'
             '（这段时间有没有值得注意的更新）</div><ul>%s</ul></div>'
             % (len(facts), "".join(items)))
 
@@ -280,6 +287,7 @@ def _watch_html(facts, watchlist, today, annotations):
 def build_section(repos, annotations, period_key, label, added, first_time,
                   blacklist, watched, stats, watch_facts, watchlist, today):
     cards, blocked, section_keys = [], [], set()
+    watched_out = 0
     for r in repos:
         key = f"{r['owner']}/{r['name']}"
         section_keys.add(key)
@@ -287,32 +295,262 @@ def build_section(repos, annotations, period_key, label, added, first_time,
             if key not in blocked:
                 blocked.append(key)
             continue
+        if key in watched:
+            watched_out += 1          # 已关注的统一挪到末尾的「关注项目动态」
+            continue
         card = build_card(r, annotations, label, period_key, added, first_time, watched, stats)
         order = 0 if key in first_time else (1 if key in added else 2)
         cards.append((order, card))
     cards.sort(key=lambda t: t[0])      # 稳定排序：组内保持原名榜名次
 
-    watch_html = ""
-    if watch_facts:
-        mine = {k: v for k, v in watch_facts.items() if k in section_keys}
-        watch_html = _watch_html(mine, watchlist, today, annotations)
-
     takeaway = annotations.get("summary", {}).get(period_key, "")
     take_html = f"<p class='takeaway'>{_esc(_clean_multi(takeaway))}</p>" if takeaway else ""
+    extra = (' <span class="count">另有 %d 个已关注 → <a href="#watch">见末尾</a></span>'
+             % watched_out if watched_out else "")
 
     return f"""
       <section class="sec" id="{period_key}">
         <div class="sec-head">
-          <h2>{label}热门 <span class="count">{len(repos)} 个</span></h2>
+          <h2>{label}热门 <span class="count">{len(cards)} 个</span>{extra}</h2>
         </div>
         {take_html}
         <ul class="grid">
 {chr(10).join(c for _o, c in cards)}
             </ul>
-        {watch_html}
         {_blocked_html(blocked) if blocked else ""}
       </section>
     """
+
+
+def _meta_join(parts):
+    return " · ".join(p for p in parts if p)
+
+
+def _disc_card(item, tag, watched, ann, zh=""):
+    """拓展发现里的一张豆腐块卡片：与三榜同版式，优先显示中文注解。"""
+    key = item.get("key") or ""
+    title = item.get("repo") or item.get("title") or ""
+    url = item.get("url") or "#"
+    badges = '<span class="dtag">%s</span>' % _esc(tag)
+    if key:
+        buttons = _watch_button(key) + _block_button(key)
+    elif url.startswith("http"):
+        # 外链条目：没有仓库可记，只能从本页隐藏（写 muted_links.json）
+        buttons = ('<button class="blk" data-url="%s" title="隐藏这条">×</button>'
+                   % _esc(url))
+    else:
+        buttons = ""
+
+    entry = (ann or {}).get(key) or {}
+    intro = _clean_multi(entry.get("intro") or "")
+    if not intro and zh:
+        intro = _clean_multi(zh)
+    tags = entry.get("tags") or []
+    if intro:
+        intro_html = _esc(intro)
+        tags_html = "".join('<span class="tag">%s</span>' % _esc(t) for t in tags[:2])
+    elif key:
+        # 仓库卡片还没写注解时先退回原始描述，并标出来，避免读者以为是中文说明
+        fallback = _clean_multi(item.get("desc") or "")
+        intro_html = (_esc(fallback) + ' <span class="en">（原文，待补中文）</span>'
+                      if fallback else '<span class="missing">（待补中文说明）</span>')
+        tags_html = ""
+    else:
+        # 社区条目（HN / Lobsters / PH）是英文标题，本来就没有中文注解
+        intro_html = _esc(_clean_multi(item.get("desc") or ""))
+        tags_html = ""
+
+    meta = item.get("_meta") or ""
+    meta_html = ('<div class="meta"><span class="dim">%s</span></div>' % _esc(meta)) if meta else ""
+    tags_block = ('<div class="tags">%s</div>' % tags_html) if tags_html else ""
+
+    return f"""
+              <li class="card">
+                <div class="card-head"><a class="repo" href="{_esc(url)}" target="_blank" rel="noopener">{_esc(title)}</a></div>
+                <div class="card-sub">{badges}<span class="sub-gap"></span>{buttons}</div>
+                <p class="intro">{intro_html}</p>
+                {tags_block}
+                {meta_html}
+              </li>
+            """
+
+
+def _disc_module(title, sub, items, tag, watched, ann, empty_text, notes=None):
+    notes = notes or {}
+    cards = "".join(_disc_card(it, tag, watched, ann, notes.get(it.get("url") or "")) for it in items)
+    body = (f'<ul class="grid">{cards}</ul>' if cards
+            else '<p class="empty">%s</p>' % _esc(empty_text))
+    return ('<div class="disc"><div class="dh">%s<span class="dsub">%s</span></div>%s</div>'
+            % (_esc(title), _esc(sub), body))
+
+
+def _appearances(ctx):
+    """关注项目今天出现在哪几个模块里：三榜 + 七个拓展模块。"""
+    snap = ctx.get("snap") or {}
+    disc = (ctx.get("discover") or {}).get("modules") or {}
+    out = {}
+    for pid, label in (("daily", "日榜"), ("weekly", "周榜"), ("monthly", "月榜")):
+        for r in (snap.get("periods", {}).get(pid) or {}).get("repos", []):
+            out.setdefault("%s/%s" % (r["owner"], r["name"]), []).append(label)
+    for mid, label in (("new_repos", "新项目速报"), ("help_wanted", "求贡献榜"),
+                       ("pypi", "PyPI"), ("npm", "npm"), ("hn", "HN"), ("lobsters", "Lobsters"),
+                       ("producthunt", "Product Hunt"), ("hellogithub", "HelloGitHub")):
+        for it in (disc.get(mid) or {}).get("items") or []:
+            key = it.get("key")
+            if key:
+                out.setdefault(key, []).append(label)
+    return out
+
+
+def build_watch_section(facts, watchlist, today, annotations, appearances):
+    """末尾统一的「关注项目动态」：列表形式，并标出它今天出现在哪几个模块。"""
+    if not facts:
+        return ""
+    cfg = (watchlist or {}).get("repos", {})
+
+    def sortkey(k):
+        # 有更新说明的排前面；同组内按出现的模块数从多到少
+        has_changes = 0 if (cfg.get(k) or {}).get("changes") else 1
+        return (has_changes, -len(appearances.get(k) or []), k)
+
+    ordered = sorted(facts, key=sortkey)
+    mine = {k: facts[k] for k in ordered}
+    board_keys = {k for k, mods in appearances.items()
+                  if any(m in ("日榜", "周榜", "月榜") for m in mods)}
+    body = _watch_html(mine, watchlist, today, annotations, appearances, board_keys)
+    return ('<section class="sec" id="watch">'
+            '<div class="sec-head"><h2>关注项目动态 <span class="count">%d 个</span></h2></div>'
+            '%s</section>' % (len(facts), body))
+
+
+def build_discover(discover, watchlist=None, blacklist=None, annotations=None,
+                   community_notes=None, muted=None):
+    """拓展发现：星数榜单之外的 8 个信息源。
+
+    已关注的条目不再出现在模块里（统一挪到末尾的「关注项目动态」），
+    所以模块里剩下的就是「还没关注、值得看一眼」的东西。
+    """
+    if not discover:
+        return ""
+    mods = discover.get("modules") or {}
+    watched = set((watchlist or {}).get("repos", {}))
+    blocked = set(blacklist or ())
+    ann = (annotations or {}).get("repos", {})
+    notes = community_notes or {}
+    muted_set = set(muted or ())
+
+    def prep(name):
+        m = mods.get(name) or {}
+        items = (m.get("items") or []) if m.get("ok") else []
+        m["_had_items"] = bool(items)
+        out = []
+        for it in items:
+            key = it.get("key")
+            # 黑名单：刚在页面点掉的，缓存里还在，渲染时再过滤一次
+            if key and (key in blocked or key in watched):
+                continue
+            if it.get("url") in muted_set:
+                continue
+            out.append(it)
+        return m, out
+
+    def _empty_mod(m):
+        if not m.get("ok"):
+            return "暂时取不到（%s）" % (m.get("error") or "无数据")
+        if m.get("_had_items") or m.get("filtered"):
+            return "今天的条目都已屏蔽或已关注"
+        return "今天没有符合条件的条目"
+
+    blocks = []
+
+    m, items = prep("new_repos")
+    for it in items:
+        it["_meta"] = _meta_join([("%s ★" % _fmt(it.get("stars"))),
+                                  it.get("lang") or "",
+                                  "建于 %s" % it.get("created", "")])
+    blocks.append(_disc_module("新项目速报", "近 30 天新建 · 500 星以上",
+                               items, "新项目", watched, ann,
+                               _empty_mod(m)))
+
+    m, items = prep("help_wanted")
+    for it in items:
+        it["_meta"] = _meta_join([("%s ★" % _fmt(it.get("stars"))),
+                                  "open issues %s" % _fmt(it.get("issues")),
+                                  it.get("lang") or ""])
+    blocks.append(_disc_module("求贡献榜", "help-wanted issue 多 · 1000 星以上",
+                               items, "求贡献", watched, ann,
+                               _empty_mod(m)))
+
+    m, items = prep("pypi")
+    for it in items:
+        week = it.get("week")
+        it["_meta"] = _meta_join([("周下载 %s" % _fmt(week)) if isinstance(week, int) else "周下载取不到",
+                                  "%s ★" % _fmt(it.get("stars"))])
+    if not m.get("ok"):
+        empty = _empty_mod(m)
+    elif m.get("_had_items") or m.get("filtered"):
+        empty = "今天的条目都已屏蔽或已关注"
+    elif not m.get("py_repos"):
+        empty = "今天榜上没有 Python 项目"
+    else:
+        empty = ("今日榜上 %s 个 Python 项目，没有一个能在 PyPI 核实到归属"
+                 % m.get("py_repos", 0))
+    blocks.append(_disc_module("PyPI 下载量", "星数 vs 真实安装量",
+                               items, "PyPI", watched, ann, empty))
+
+    # ③b npm 下载量
+    m, items = prep("npm")
+    for it in items:
+        week = it.get("week")
+        it["_meta"] = _meta_join([("周下载 %s" % _fmt(week)) if isinstance(week, int) else "周下载取不到",
+                                  "%s ★" % _fmt(it.get("stars"))])
+    if not m.get("ok"):
+        empty = _empty_mod(m)
+    elif m.get("_had_items") or m.get("filtered"):
+        empty = "今天的条目都已屏蔽或已关注"
+    elif not m.get("js_repos"):
+        empty = "今天榜上没有 JS/TS 项目"
+    else:
+        empty = ("今日榜上 %s 个 JS/TS 项目，没有一个能在 npm 核实到归属"
+                 % m.get("js_repos", 0))
+    blocks.append(_disc_module("npm 下载量", "星数 vs 真实安装量",
+                               items, "npm", watched, ann, empty))
+
+    m, items = prep("hn")
+    for it in items:
+        it["_meta"] = _meta_join(["%s 分" % it.get("points", 0),
+                                  "%s 条评论" % it.get("comments", 0)])
+    blocks.append(_disc_module("Hacker News · Show HN", "近 3 天 · 60 分以上",
+                               items, "HN", watched, ann,
+                               _empty_mod(m), notes))
+
+    m, items = prep("lobsters")
+    for it in items:
+        it["_meta"] = _meta_join(["%s 分" % it.get("score", 0),
+                                  "%s 评论" % it.get("comments", 0)])
+    blocks.append(_disc_module("Lobsters · 热门", "技术向 · 按分数",
+                               items, "Lobsters", watched, ann,
+                               _empty_mod(m), notes))
+
+    m, items = prep("producthunt")
+    for it in items:
+        it["_meta"] = "新品"
+    blocks.append(_disc_module("Product Hunt · 新品", "官方 Atom feed",
+                               items, "PH", watched, ann,
+                               _empty_mod(m), notes))
+
+    m, items = prep("hellogithub")
+    for it in items:
+        it["_meta"] = it.get("title") or ""
+    blocks.append(_disc_module("HelloGitHub · 精选", "中文编辑推荐",
+                               items, "HelloGitHub", watched, ann,
+                               _empty_mod(m)))
+
+    ok = sum(1 for v in mods.values() if v.get("ok"))
+    return ('<section class="sec" id="discover">'
+            '<div class="sec-head"><h2>拓展发现 <span class="count">%d / %d 个模块</span></h2></div>'
+            '<div class="disc-grid">%s</div></section>'
+            % (ok, len(blocks), "".join(blocks)))
 
 
 def build_sync_block(blacklist, watchlist, day):
@@ -383,6 +621,10 @@ def main():
         "{{FETCHED_AT}}": _esc(fetched),
         "{{LEAD}}": lead_html,
         "{{SECTIONS}}": "\n".join(sections),
+        "{{DISCOVER}}": build_discover(ctx.get("discover"), watchlist, ctx.get("blacklist"), annotations,
+                                ctx.get("community_notes"), ctx.get("muted_links")),
+        "{{WATCH}}": build_watch_section(watch_facts, watchlist, day, annotations,
+                                        _appearances(ctx)),
         "{{TOTAL_REPOS}}": str(total),
         "{{DIFF}}": ctx.get("diff_html") or "",
         "{{SYNC_BLOCK}}": build_sync_block(

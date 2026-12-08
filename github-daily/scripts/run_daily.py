@@ -283,7 +283,8 @@ def diff_html(prev_at, cur_at, diff, missing_annotations, first_time=None):
     )
 
 
-def missing_annotations(snap, annotations):
+def missing_annotations(snap, annotations, extra_keys=None):
+    """哪些仓库还缺中文注解：三榜 + 拓展发现里能认出仓库的条目。"""
     have = annotations.get("repos", {}) if annotations else {}
     missing = []
     for period in snap.get("periods", {}).values():
@@ -292,6 +293,9 @@ def missing_annotations(snap, annotations):
             ann = have.get(key) or {}
             if not ann.get("intro"):
                 missing.append(key)
+    for key in (extra_keys or ()):
+        if not ((have.get(key) or {}).get("intro")):
+            missing.append(key)
     # 去重保序
     seen, out = set(), []
     for k in missing:
@@ -304,6 +308,37 @@ def missing_annotations(snap, annotations):
 # --------------------------------------------------------------------------
 # 渲染
 # --------------------------------------------------------------------------
+
+DISCOVER_FILE = DATA / "discover.json"
+
+
+def collect_discover(snap, blacklist):
+    """拓展发现：当天首次渲染时抓一次，之后复用缓存。
+
+    缓存不只看日期，还看它对应的抓取批次（snap_fetched_at）——同一天重跑抓取后要刷新。
+    """
+    today = datetime.now().strftime("%Y-%m-%d")
+    cached = _load(DISCOVER_FILE, {}) or {}
+    if (cached.get("date") == today and (cached.get("modules") or {})
+            and cached.get("snap_fetched_at") == (snap.get("fetched_at") or "")):
+        return cached
+    cmd = [
+        sys.executable,
+        str(ROOT / "scripts" / "discover.py"),
+        "--snap", str(DATA / "last_raw.json"),
+        "--blocked", str(DATA / "blacklist.json"),
+        "--out", str(DISCOVER_FILE),
+        "--force",
+    ]
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    try:
+        subprocess.run(cmd, env=env, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=180)
+    except Exception as exc:
+        print("拓展发现抓取失败：%s" % exc)
+    return _load(DISCOVER_FILE, {}) or {}
+
 
 def build_report(context_path, annotations_path, out_path):
     cmd = [
@@ -579,12 +614,15 @@ def _local_watch_facts(repo, history, today, snap):
     return {"last_seen": last_seen, "gap": gap, "star_delta": delta, "stars": stars_now}
 
 
-def collect_watch_facts(watchlist, snap, history, today):
-    """只为「今天在榜」的关注项目取更新事实；同一天重渲染复用缓存，避免重复打 API。"""
+def collect_watch_facts(watchlist, snap, history, today, extra_keys=None):
+    """只为「今天出现过」的关注项目取更新事实；同一天重渲染复用缓存，避免重复打 API。
+
+    extra_keys 用来把「拓展发现」里出现的关注项目也算进来——它们不一定在三个榜单上。
+    """
     repos = list((watchlist or {}).get("repos", {}))
     if not repos:
         return {}
-    today_keys = {k for _p, k, _r in _iter_keys(snap)}
+    today_keys = {k for _p, k, _r in _iter_keys(snap)} | set(extra_keys or ())
     cache = (_load(WATCH_FACTS_FILE, {"repos": {}}) or {}).get("repos", {})
     facts = {}
     for repo in repos:
@@ -779,10 +817,16 @@ def main():
             added_all |= added_by_period[period]
     first_time = {k for k in added_all if k not in prior_keys}
 
-    # 关注名单：只对今天在榜的关注项目取更新事实（有缓存则复用）
-    watch_facts = collect_watch_facts(watchlist, snap, history, cur_date)
+    # 拓展发现先抓：它里面的项目也可能在关注名单里，供下面的关注事实一并覆盖
+    discover = collect_discover(snap, blacklist)
+    discover_keys = {it.get("key")
+                     for m in (discover.get("modules") or {}).values()
+                     for it in (m.get("items") or []) if it.get("key")}
 
-    miss = missing_annotations(snap, annotations)
+    # 关注名单：对今天在榜或在拓展发现里出现过的关注项目取更新事实（有缓存则复用）
+    watch_facts = collect_watch_facts(watchlist, snap, history, cur_date, discover_keys)
+
+    miss = missing_annotations(snap, annotations, discover_keys)
     diff_md = diff_text(prev_at, cur_at, diff, miss, first_time)
     fragment = diff_html(prev_at, cur_at, diff, miss, first_time)
 
@@ -796,6 +840,13 @@ def main():
     # 渲染：先把「近N日新增」等派生数据算进快照，再一次性交给渲染层
     recent = recent_star_delta(history, snap, cur_date)
     attach_star_3d(snap, recent)
+    if discover:
+        mods = discover.get("modules") or {}
+        ok = sum(1 for m in mods.values() if m.get("ok"))
+        print("拓展发现：%d / %d 个模块（%s）" % (
+            ok, len(mods),
+            "、".join("%s %d" % (k, len((v.get("items") or []))) for k, v in mods.items())))
+
     context = {
         "date": day,
         "snap": snap,
@@ -806,6 +857,9 @@ def main():
         "watchlist": watchlist or {},
         "watch_facts": watch_facts or {},
         "diff_html": fragment,
+        "discover": discover,
+        "community_notes": (_load(DATA / "community_notes.json", {}) or {}).get("items", {}),
+        "muted_links": (_load(DATA / "muted_links.json", {}) or {}).get("links", []),
     }
     context_path = DATA / "render_context.json"
     _dump(context_path, context)

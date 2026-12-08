@@ -14,6 +14,7 @@ blacklist.json / watchlist.json，然后自动重渲染日报。
 接口:
     GET  /ping        -> {"ok": true}
     POST /add         -> {"type": "block"|"watch", "repo": "owner/name"}
+                     {"type": "mute", "url": "https://..."}   # 隐藏外链条目
                          写入对应名单并触发一次 --no-fetch 重渲染
 
 安全边界：只绑定 127.0.0.1，只接受这两个动作，仓库名做格式校验。
@@ -53,6 +54,22 @@ def _save(path, obj):
     with open(path, "w", encoding="utf-8") as f:
         json.dump(obj, f, ensure_ascii=False, indent=2)
         f.write("\n")
+
+
+URL_RE = re.compile(r"^https?://[^\s<>\"]{6,500}$")
+MUTE_FILE = "muted_links.json"
+
+
+def mute_url(url):
+    """隐藏一条外链（HN / Lobsters / PH 这类没有仓库的条目）。"""
+    path = DATA / MUTE_FILE
+    doc = _load(path, {"links": []})
+    links = doc.setdefault("links", [])
+    if url in links:
+        return False
+    links.append(url)
+    _save(path, doc)
+    return True
 
 
 def add_repo(kind, repo):
@@ -134,9 +151,19 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return self._json(400, {"ok": False, "error": "bad json"})
         kind = (payload.get("type") or "").strip()
+        if kind == "mute":
+            url = (payload.get("url") or "").strip()
+            if not URL_RE.match(url):
+                return self._json(400, {"ok": False, "error": "url 不合法"})
+            added = mute_url(url)
+            result = rebuild_once()
+            print("[%s] 隐藏 %s -> 写入=%s 重渲染=%s"
+                  % (datetime.now().strftime("%H:%M:%S"), url, added, result), flush=True)
+            return self._json(200, {"ok": True, "added": added, "rebuild": result,
+                                    "file": MUTE_FILE})
         repo = (payload.get("repo") or "").strip()
         if kind not in FILES:
-            return self._json(400, {"ok": False, "error": "type 只能是 block / watch"})
+            return self._json(400, {"ok": False, "error": "type 只能是 block / watch / mute"})
         if not REPO_RE.match(repo):
             return self._json(400, {"ok": False, "error": "repo 要写成 owner/name"})
         added = add_repo(kind, repo)

@@ -107,6 +107,9 @@
   .watch .changes{margin:4px 0 0;padding:5px 8px;background:#f6f4ee;border-left:3px solid #c9b98a;color:#3c3a33;font-size:12.5px;line-height:1.65;}
   .watch .changes b{color:#7a6220;}
   .watch .changes .ex{color:#6b675f;}
+  .watch .mods{margin:2px 0 4px;font-size:12px;color:#6b675f;}
+  .watch .mods .mod{display:inline-block;font-size:11px;color:#2f4a6d;background:#e8eefa;
+    border:1px solid #c3d2ec;border-radius:20px;padding:0 8px;margin:0 4px 2px 0;}
 
   /* 名单同步 */
   .sync{margin:28px 0 0;padding:12px 14px;border:1px dashed #d9cfb8;border-radius:8px;background:#fbf8f0;}
@@ -116,6 +119,29 @@
     color:#8a6d1f;cursor:pointer;font-family:inherit;}
   .sync-btn:hover{background:#fdf9ec;}
   .sync-tip{margin-left:10px;font-size:12px;color:#8a8578;}
+
+  /* 拓展发现 */
+  .disc-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:14px;}
+  .disc{border:1px solid var(--line);border-radius:10px;padding:14px 16px;background:var(--card);}
+  .disc .dh{font-family:Georgia,"Songti SC","SimSun",serif;font-size:16px;font-weight:700;margin-bottom:2px;}
+  .disc .dsub{display:block;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif;
+    font-size:11.5px;font-weight:400;color:var(--ink-2);letter-spacing:.02em;margin-bottom:8px;}
+  .disc ul{list-style:none;margin:0;padding:0;}
+  .disc .grid{grid-template-columns:1fr;gap:10px;}
+  .disc .card{padding:12px 14px;gap:7px;}
+  .disc .card .intro{font-size:13px;color:#43403a;}
+  .disc .en{color:#8a8578;font-size:11.5px;}
+  .disc .card .lang{white-space:normal;}
+  .disc .dtag{flex:none;font-size:11px;font-weight:600;color:#2f4a6d;background:#e8eefa;
+    border:1px solid #c3d2ec;border-radius:20px;padding:1px 8px;white-space:nowrap;}
+  .disc li{margin:0 0 9px;font-size:13px;line-height:1.55;}
+  .disc li:last-child{margin-bottom:0;}
+  .disc a{color:var(--ink);font-weight:600;text-decoration:none;border-bottom:1px dotted #c3cfdf;word-break:break-all;}
+  .disc a:hover{color:var(--accent);}
+  .disc .dmeta{color:var(--ink-2);font-size:11.5px;margin-left:6px;white-space:nowrap;}
+  .disc .desc{margin:2px 0 0;font-size:12.5px;color:#43403a;}
+  .disc .empty{margin:0;font-size:12.5px;color:#8a8578;}
+  @media(max-width:720px){.disc-grid{grid-template-columns:1fr;}}
 
   /* 轻提示 */
   #dl-toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%) translateY(10px);background:#1c1a17;
@@ -136,6 +162,8 @@
       <a href="#daily">今日热门</a>
       <a href="#weekly">本周热门</a>
       <a href="#monthly">本月热门</a>
+      <a href="#discover">拓展发现</a>
+      <a href="#watch">关注动态</a>
       <span class="spacer"></span>
       <button class="export-btn" id="export-btn" type="button">导出长图</button>
     </div>
@@ -158,6 +186,8 @@
     <main>
       {{DIFF}}
       {{SECTIONS}}
+      {{DISCOVER}}
+      {{WATCH}}
     </main>
 
     <footer>
@@ -227,9 +257,23 @@
   load().forEach(function(repo){Array.prototype.forEach.call(document.querySelectorAll('li.card'),function(card){
       var a=card.querySelector('a.repo');if(!a)return;
       if(a.getAttribute('href').replace('https://github.com/','')===repo){hide(card,repo)}})});
+  loadM().forEach(function(url){Array.prototype.forEach.call(document.querySelectorAll('#discover li.card'),function(card){
+      var a=card.querySelector('a.repo');if(!a)return;
+      if(a.getAttribute('href')===url&&card.parentNode){card.parentNode.removeChild(card)}})});
+  function loadM(){try{return JSON.parse(localStorage.getItem('gd_muted')||'[]')}catch(e){return []}}
+  function saveM(a){try{localStorage.setItem('gd_muted',JSON.stringify(a))}catch(e){}}
   document.addEventListener('click',function(e){
     var b=e.target.closest?e.target.closest('button.blk'):null;if(!b)return;e.preventDefault();
-    var card=b.closest('li.card');if(!card)return;var repo=b.getAttribute('data-repo');if(!repo)return;
+    var card=b.closest('li.card');if(!card)return;
+    var url=b.getAttribute('data-url');
+    if(url){                                   /* 外链条目：只做隐藏 */
+      if(card.parentNode){card.parentNode.removeChild(card)}
+      var m=loadM();if(m.indexOf(url)<0){m.push(url);saveM(m)}
+      fetch(SA+'/add',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({type:'mute',url:url})}).then(function(r){return r.ok}).catch(function(){return false})
+        .then(function(ok){toast(ok?'已隐藏这条，明天抓取时也会跳过':'已在页面隐藏；本地服务未运行，下次刷新可能再出现')});
+      return;}
+    var repo=b.getAttribute('data-repo');if(!repo)return;
     hide(card,repo);
     send('block',repo).then(function(ok){
       if(ok){toast('已加入黑名单并写入名单，明天起不再出现（刷新本页可见最新）');}

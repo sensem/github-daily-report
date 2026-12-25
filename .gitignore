@@ -1,10 +1,19 @@
-# 凭证与本地配置
-.github-token*.txt
+# 凭证与本地配置（只留在本机）
+.github-token*
 *.token
+.env
+.env.*
 
-# 运行时数据（抓取快照、注解、名单、日志、报表）
+# 运行时数据（抓取快照、个人名单、备注、曝光/核实状态、日志、报表）
 github-daily/data/
 
-# Python
+# Python / 编辑器 / 运行临时文件
 __pycache__/
-*.pyc
+*.py[cod]
+.pytest_cache/
+*.log
+*.lock
+*.tmp
+*.swp
+.DS_Store
+Thumbs.db

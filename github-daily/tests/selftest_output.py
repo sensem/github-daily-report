@@ -178,10 +178,15 @@ recent_ok = True
 if daily_cards:
     recent_ok = bool(recent_spans) and all(
         "近" in s or "今日" in s for s in recent_spans)
-    if not any("近" in s for s in recent_spans):
+    # 整张日榜都是新项目时没有 3 日基线，全部回落到 GitHub 当日数据，这是正常的
+    has_baseline = any(r.get("star_3d")
+                       for p in raw["periods"].values() for r in p["repos"])
+    if has_baseline and not any("近" in s for s in recent_spans):
         recent_ok = False
 checks.append(("日榜卡片显示近N日新增（含基线标注）",
-               recent_ok and ('title="对比 ' in daily_sec or not daily_cards)))
+               recent_ok and ('title="对比 ' in daily_sec
+                              or 'title="今天首次进榜' in daily_sec
+                              or not daily_cards)))
 checks.append(("周榜/月榜仍保持 GitHub 的周月口径",
                "本周 +" in _section(h, "weekly") or "本月 +" in _section(h, "monthly")))
 
@@ -210,7 +215,12 @@ if watched:
     changes = {k: ((v or {}).get("changes") or "").strip()
                for k, v in watchlist.get("repos", {}).items()}
     # 关注项目可能只在拓展发现里出现，所以按 watch_facts 判断「今天出现了」
-    want = [(k, c) for k, c in changes.items() if c and k in wfacts]
+    # 只有“本期核实到真实变化 + changes 写于当天”的说明才应被当作本期更新。
+    want = [(k, c) for k, c in changes.items() if c and k in wfacts
+            and (wfacts[k].get("check_verified")
+                 or (wfacts[k].get("evidence") or {}).get("verified"))
+            and (wfacts[k].get("evidence") or {}).get("has_changes")
+            and (watchlist["repos"].get(k) or {}).get("changes_date") == cur_date]
     rendered = all(c[:24] in h for _, c in want) if want else True
     checks.append(("关注项目的更新说明已渲染（%d 条）" % len(want), rendered))
     stale_changes = [k for k, _c in want
@@ -278,8 +288,15 @@ checks.append(("每个折叠块含摘要行与明细列表", struct_ok))
 
 # 拓展发现：7 个模块（新项目 / 求贡献 / PyPI / HN / Lobsters / PH / HelloGitHub）
 disc_path = base / "data" / "discover.json"
-if disc_path.exists():
+ctx_path = base / "data" / "render_context.json"
+if ctx_path.exists():
+    # R2 之后 discover.json 是原始候选池；真正选定并展示的条目在 render_context 里。
+    disc = (json.loads(ctx_path.read_text(encoding="utf-8")).get("discover") or {})
+elif disc_path.exists():
     disc = json.loads(disc_path.read_text(encoding="utf-8"))
+else:
+    disc = None
+if disc is not None:
     mods = disc.get("modules") or {}
     idx = h.find('id="discover"')
     disc_seg = h[h.rfind("<section", 0, idx):h.find("</section>", idx)] if idx != -1 else ""

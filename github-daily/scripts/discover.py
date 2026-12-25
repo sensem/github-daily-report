@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""拓展发现：星数榜单之外的 7 个信息源。
+"""拓展发现：星数榜单之外的 8 个信息源。
 
     python discover.py --out data/discover.json [--force]
 
@@ -15,6 +15,10 @@
 
 任何一个源失败都只影响自己那一块：结果里对应模块写成 ok=false + error，
 报告里显示「暂时取不到」，不影响其它模块和整份日报。
+
+R2：新项目速报、求贡献榜、HelloGitHub 保留接口本次已经返回的候选池，
+由 candidate_trial.py 在所有名单过滤之后决定展示哪些。这里不翻下一页、
+不为补位多发请求；实际展示仍每栏最多 5 条。
 """
 
 import argparse
@@ -30,11 +34,14 @@ import requests
 UA = "Mozilla/5.0 (compatible; github-daily/1.0)"
 HEADERS = {"User-Agent": UA, "Accept": "application/json, text/html;q=0.9, */*;q=0.8"}
 LIMIT = 5
+CANDIDATE_LIMIT = 20
+_REQUEST_COUNT = {"total": 0}
 
 
 def _get(url, **kw):
     kw.setdefault("headers", HEADERS)
     kw.setdefault("timeout", 20)
+    _REQUEST_COUNT["total"] += 1
     return requests.get(url, **kw)
 
 
@@ -65,6 +72,7 @@ def _gh_get(path, params=None, token="", attempts=3):
         headers["Authorization"] = "Bearer " + token
     last = ""
     for i in range(attempts):
+        _REQUEST_COUNT["total"] += 1
         r = requests.get("https://api.github.com" + path, headers=headers,
                          params=params, timeout=25)
         if r.status_code in (403, 429):
@@ -87,24 +95,19 @@ def collect_new_repos(token, blocked):
         "q": "created:>%s stars:>500" % since,
         "sort": "stars", "order": "desc", "per_page": 20,
     }, token)
-    items, skipped = [], 0
-    for it in data.get("items", []):
+    candidates = []
+    for it in (data.get("items") or [])[:CANDIDATE_LIMIT]:
         key = it["full_name"]
-        if key in blocked:
-            skipped += 1          # 被黑名单挡掉的，继续往后补位
-            continue
-        items.append({
+        candidates.append({
             "repo": key,
             "url": it["html_url"],
-            "stars": it["stargazers_count"],
+            "stars": it.get("stargazers_count"),
             "lang": it.get("language") or "",
             "desc": _trim(it.get("description"), 110),
             "created": (it.get("created_at") or "")[:10],
         })
-        if len(items) >= LIMIT:
-            break
     return {"ok": True, "query": "created:>%s stars:>500" % since,
-            "items": items, "filtered": skipped}
+            "candidates": candidates}
 
 
 def collect_help_wanted(token, blocked):
@@ -112,26 +115,21 @@ def collect_help_wanted(token, blocked):
         "q": "help-wanted-issues:>20 stars:>1000",
         "sort": "help-wanted-issues", "order": "desc", "per_page": 20,
     }, token)
-    items, skipped = [], 0
-    for it in data.get("items", []):
+    candidates = []
+    for it in (data.get("items") or [])[:CANDIDATE_LIMIT]:
         key = it["full_name"]
         if it.get("archived"):
             continue
-        if key in blocked:
-            skipped += 1
-            continue
-        items.append({
+        candidates.append({
             "repo": key,
             "url": it["html_url"],
-            "stars": it["stargazers_count"],
+            "stars": it.get("stargazers_count"),
             "issues": it.get("open_issues_count"),
             "lang": it.get("language") or "",
             "desc": _trim(it.get("description"), 100),
         })
-        if len(items) >= LIMIT:
-            break
     return {"ok": True, "query": "help-wanted-issues:>20 stars:>1000",
-            "items": items, "filtered": skipped}
+            "candidates": candidates}
 
 
 # --------------------------------------------------------------------------
@@ -145,6 +143,7 @@ def _pypi_candidates(name):
 
 def _pypi_meta(pkg):
     try:
+        _REQUEST_COUNT["total"] += 1
         r = requests.get("https://pypi.org/pypi/%s/json" % pkg, headers=HEADERS, timeout=15)
         return r.json().get("info") or {} if r.status_code == 200 else None
     except Exception:
@@ -165,6 +164,7 @@ def _pypi_owner_repo(info):
 def _pypi_week(pkg, attempts=2):
     for i in range(attempts):
         try:
+            _REQUEST_COUNT["total"] += 1
             r = requests.get("https://pypistats.org/api/packages/%s/recent" % pkg,
                              headers=HEADERS, timeout=20)
             if r.status_code == 429:
@@ -212,6 +212,7 @@ def collect_pypi(snap, blocked):
 
 def _npm_meta(pkg):
     try:
+        _REQUEST_COUNT["total"] += 1
         r = requests.get("https://registry.npmjs.org/" + pkg, headers=HEADERS, timeout=20)
         return r.json() if r.status_code == 200 else None
     except Exception:
@@ -227,6 +228,7 @@ def _npm_owner_repo(meta):
 
 def _npm_week(pkg):
     try:
+        _REQUEST_COUNT["total"] += 1
         r = requests.get("https://api.npmjs.org/downloads/point/last-week/" + pkg,
                          headers=HEADERS, timeout=20)
         if r.status_code != 200:
@@ -335,14 +337,14 @@ def collect_hellogithub():
     r = _get("https://api.hellogithub.com/v1/", params={"sort_by": "featured", "page": 1})
     data = r.json()
     items = []
-    for it in (data.get("data") or [])[:LIMIT]:
+    for it in (data.get("data") or [])[:CANDIDATE_LIMIT]:
         items.append({
             "repo": it.get("full_name"),
             "url": "https://github.com/" + (it.get("full_name") or ""),
             "title": _trim(it.get("title"), 60),
             "desc": _trim(it.get("summary"), 120),
         })
-    return {"ok": True, "items": items}
+    return {"ok": True, "candidates": items, "candidate_total": len(data.get("data") or [])}
 
 
 # --------------------------------------------------------------------------
@@ -361,10 +363,26 @@ def collect(snap, blocked, token="", muted=None):
         ("hellogithub", collect_hellogithub),
     ]
     for name, fn in tasks:
+        before_requests = _REQUEST_COUNT["total"]
         try:
             mod = fn()
         except Exception as exc:  # noqa: BLE001
             modules[name] = {"ok": False, "error": _trim(str(exc), 120), "items": []}
+            continue
+        mod["request_count"] = _REQUEST_COUNT["total"] - before_requests
+        if name in ("new_repos", "help_wanted", "hellogithub"):
+            raw_items = mod.get("candidates") or []
+            kept = []
+            for it in raw_items:
+                key = it.get("key") or it.get("repo") or _gh_key(it.get("url"))
+                it["key"] = key or ""
+                kept.append(it)
+            # 候选池原样保留；屏蔽、已关注、重复和近期展示都在拿到名单后统一处理。
+            mod["candidates"] = kept
+            mod["items"] = []
+            mod["filtered"] = 0
+            mod["selection_pending"] = True
+            modules[name] = mod
             continue
         # 统一补 key（能认出 GitHub 仓库的才补），并按黑名单过滤
         raw_items = mod.get("items") or []
@@ -382,9 +400,12 @@ def collect(snap, blocked, token="", muted=None):
         mod["filtered"] = mod.get("filtered", 0) + (len(raw_items) - len(kept))
         modules[name] = mod
     return {
+        "schema": 2,
+        "ok": True,
         "date": datetime.now().strftime("%Y-%m-%d"),
         "snap_fetched_at": snap.get("fetched_at") or "",
         "fetched_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "request_count": _REQUEST_COUNT["total"],
         "modules": modules,
     }
 

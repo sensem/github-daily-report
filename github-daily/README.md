@@ -17,12 +17,22 @@ github-daily/
 │       └── report_template.html   版式与全部 CSS/JS（改样式只改这里）
 ├── requirements.txt        运行时依赖
 ├── scripts/
-│   └── run_daily.py        编排：抓取 → 派生数据 → 渲染 → 差异 → 名单 → 发布
+│   ├── run_daily.py        编排：校验 → 抓取 → 派生数据 → 渲染 → 差异 → 交付状态
+│   ├── state_store.py      唯一名单状态机：watch/block/undo、冲突、三方同步
+│   ├── local_server.py     本地按钮服务 v2：落盘、合并重绘、离线补同步
+│   ├── candidate_trial.py  R2 候选补位试验（默认关闭）与曝光记录
+│   ├── watch_tracking.py   R3 关注事实的时间基线与待复核队列
+│   └── discover.py         拓展来源原始采集（保留本次候选池）
 ├── vendor/bs4/             内置最小 BeautifulSoup（本机装不了 bs4）
 ├── data/
 │   ├── annotations.json    注解缓存（owner/name → intro/tags），跨天累积、只增不减
-│   ├── blacklist.json      黑名单（被屏蔽的仓库不再显示卡片）
-│   ├── watchlist.json      关注名单（关注的项目上榜时给出更新说明 + 建议）
+│   ├── blacklist.json      屏蔽名单的兼容视图（权威状态见 list_state.json）
+│   ├── watchlist.json      关注名单的兼容视图；note/changes 仍由助手直接写这里
+│   ├── list_state.json     R1 权威名单状态、revision 与操作日志（首次写操作生成）
+│   ├── watch_state.json    R3 上次上三榜/上次出现/上次成功核实的基线
+│   ├── exposure_history.json R2 每个成功发布日的最终展示集合与 A/B 本地计数
+│   ├── settings.json       R2 本地开关（缺省关闭）
+│   ├── run_status.json     最近一次尝试与最近一次成功交付的状态
 │   ├── watch_facts.json    关注项目的更新事实缓存（当天复用，避免重复打 API）
 │   ├── render_context.json 交给渲染层的完整上下文（快照 + 名单 + 统计 + 差异）
 │   ├── last_raw.json       最近一次抓取结果，同时是下一次的对比基线
@@ -33,7 +43,8 @@ github-daily/
 │   └── latest.html         最新日报固定路径，直接打开就能看
 └── tests/
     ├── selftest_diff.py    差异算法自测（构造数据，验证四类变化都能识别）
-    └── selftest_output.py  交付自检（结构、链接、注解、写作规范、差异注入等 41 项）
+    ├── selftest_output.py  交付自检（结构、链接、注解、写作规范、差异注入等）
+    └── selftest_r0123.py   R0–R3 隔离回归（只用合成数据和临时目录）
 ```
 
 ## 渲染层改了什么
@@ -108,7 +119,7 @@ python github-daily\scripts\run_daily.py --list-watched
 
 三种加法：
 
-1. **卡片右上角的圆形 ×**：优先走本地按钮服务（见下节），**一键直接写入**；服务没在运行时自动退回「本地隐藏 + 复制命令」模式。
+1. **卡片右上角的圆形 ×**：优先走本地按钮服务（见下节），**确认写入后**才改变名单；服务没在运行时只进入本浏览器的待同步区，并明确标出尚未落盘，不会假装已永久屏蔽。
 2. `python github-daily\scripts\run_daily.py --block owner/name`：写进 `data/blacklist.json` 并立即重渲染。
 3. 直接告诉我「屏蔽 xxx」，我用上面两条命令之一处理。
 
@@ -120,7 +131,7 @@ python github-daily\scripts\run_daily.py --list-watched
 - `进榜统计.csv` 仍保留历史计数，只是多一列「已屏蔽」标记为「是」——统计是事实，不该被屏蔽改掉
 - `--unblock` 解除后下次渲染即恢复卡片
 
-同一台浏览器反复打开同一份报告时，点过的 × 会通过 localStorage 记住，卡片保持隐藏；跨天则依赖 `blacklist.json`。
+同一台浏览器离线点过的操作会保存在 localStorage 待同步区；只有确认写入状态机后才对后续日报生效。服务恢复后的合并规则见下文 R1。
 
 ## 本地按钮服务（让 × / ☆ 真正一键生效）
 
@@ -131,14 +142,14 @@ python github-daily\scripts\local_server.py            # 默认 127.0.0.1:8765
 python github-daily\scripts\local_server.py --port 8790
 ```
 
-- 报告里的 × / ☆ 先 `POST /add` 到这个服务（处理了 `file://` 的 `Origin: null` CORS）
-- 服务写入 `blacklist.json` / `watchlist.json`，再自动跑一次 `--no-fetch` 重渲染，桌面副本同步更新
+- 报告里的 × / ☆ / 撤销 / 待同步批次走本地服务 v2（`/action`、`/batch`、`/state`，兼容旧 `/add`；处理了 `file://` 的 `Origin: null` CORS）
+- 服务通过唯一状态机原子落盘，再由合并协调器跑 `--no-fetch` 重绘；同仓所有卡片、计数、末尾列表和同步基线一起更新
 - **每次生成日报时自动检查**：服务没在跑就后台拉起（独立进程，不阻塞本次日报），日志里会打印「本地按钮服务：已在运行 / 已自动启动」
 - 不想让它自动起：`python github-daily\scripts\run_daily.py --no-server`
 - 服务输出写到 `data/local_server.log`；换端口用 `--port` 或环境变量 `GITHUB_DAILY_SERVER_PORT`
-- 服务不在（App/电脑重启后尚未重跑日报）时，按钮自动退回「隐藏 + 复制命令」，不会静默失败：× 复制 `屏蔽 owner/name`，☆ 复制 `关注 owner/name`
-- 改动只落在 `github-daily/data/` 两个 json 里，服务挂了也不影响第二天 08:00 的定时任务
-- 只监听 `127.0.0.1`，只接受 block / watch 两个动作，仓库名做格式校验；不要改成监听 `0.0.0.0`
+- 服务不在时操作只暂存在当前浏览器，状态栏可复制命令或恢复后“确认写入待同步操作”；关闭页面前能看到最后一次点击有没有落盘
+- 名单状态、revision 和操作日志在 `github-daily/data/list_state.json`，`blacklist.json` / `watchlist.json` 同步写成兼容视图；服务挂了不影响第二天 08:00 的定时任务
+- 只监听 `127.0.0.1`；动作限 watch / block / unwatch / unblock / resolve / undo 及纯外链 mute，仓库名做格式校验；不要改成监听 `0.0.0.0`
 
 ## 关注名单
 
@@ -190,7 +201,7 @@ API 优先用环境变量 `GITHUB_TOKEN` / `GH_TOKEN`；没设的时候自动读
 - `changes`（2–3 句）：**这段时间到底改了什么**，风格与豆腐块的简介一致；只在窗口内确实发了新版本时才写
 - 日期字段不是当天时，报告里会标「（写于 X，今日未复核）」
 
-没写 `changes` 也不会空着：脚本会从版本说明正文里挑最多 3 条要点，以「版本说明摘录」的形式兜底——但**只认这个窗口内发布的新版本**（`release.published_at >= 上次上榜日期`），旧版本的说明不会被当成这段时间的更新。
+没写本期 `changes` 时，只有**本次核实到、且晚于上次基线的正式新版本**才从版本说明正文挑最多 3 条要点作为摘录；安装步骤、往期说明、同一版本的反复出现和只涨星都不算更新证据。细则见下文 R3。
 
 未填写时区块显示「建议待补」并打印待补清单，补完跑 `--no-fetch` 即可刷新。
 
@@ -198,21 +209,104 @@ API 优先用环境变量 `GITHUB_TOKEN` / `GH_TOKEN`；没设的时候自动读
 
 ## 名单同步（跨设备）
 
-黑名单和关注名单存在 `github-daily/data/*.json` 里，是**这台机器**的事实来源；换台设备打开同一份日报时，名单不一定一致。为此日报末尾有一个「名单同步 · 跨设备」区块：
+旧版复制“屏蔽：… / 关注：…”纯文本清单的方式已由带基线的第 2 版 JSON 同步包取代。页面嵌入的 `window.__GD_LISTS__` 包含 `revision`、当前名单基线与未解决冲突；点「一键复制同步」得到 `base`（页面基线）和 `desired`（含本页待同步操作）的同步包。把它保存成文件，在接收设备上先 `--sync-preview sync.json` 查看安全项与冲突，再 `--sync-apply sync.json` 只应用安全的三方合并项。旧包不会静默覆盖本机较新的不同选择；冲突要逐项明确操作，详见下文 R1。
 
-- 生成时把当前名单**嵌入到 HTML** 里（`window.__GD_LISTS__`），文件本身自带一份基线
-- 点「一键复制同步」把 **嵌入名单 + 本机临时点过的改动** 合成一段文本复制到剪贴板：
+## R0–R3：可信交付、可撤销名单与有证据的更新（2026-12-24）
 
-```text
-github-daily 名单同步（2026-11-16）
-屏蔽：nodejs/node、sgl-project/sglang
-关注：anthropics/skills、tradermonty/claude-trading-skills
+这一版先修“源数据、展示结果、交付状态”混在一起的问题，再把名单操作做成
+可撤销、可跨设备合并的状态机，最后落实 R2 候选补位试验和 R3 证据分级。
+以下行为以本目录运行代码为准。
+
+### R0 原始榜校验与两种“零卡片”
+
+- 抓取后、计算差异和任何写盘之前，先校验**原始**日/周/月三榜：缺榜、空榜、
+  仓库标识缺失或无效、同榜重复都会整批拒绝（退出码 3）。这时只更新
+  `data/run_status.json` 的失败尝试，`last_raw.json`、快照、差异、统计和 HTML
+  全部保持上一份有效版本。恢复后不会把整榜误报成新增/重回。
+- 原始三榜完整，只是被名单过滤成零张卡片，是**正常成功交付**。页面会写
+  “今日已全部处理”，并列出原榜数 = 已屏蔽 + 已关注 + 剩余 0；原始统计照常计入。
+- 拓展发现失败会在页面上明确写“本次未取得”，没有沿用旧缓存的条目；接口报错
+  与“条目都被过滤”是不同提示。交付状态在 `data/run_status.json`，区分
+  `workspace_only` 与 `published`。
+
+### R1 唯一名单状态与离线补同步
+
+- `data/list_state.json` 是权威状态（`normal / watch / block`，另可暂时标记
+  `conflict`）。`blacklist.json`、`watchlist.json` 仍是同步写出的兼容视图；
+  助手直接写进 `watchlist.json` 的 `note/changes` 等备注会在读取时合回。
+- 页面、命令行、同步包都调用 `scripts/state_store.py` 的同一个状态转换，不再
+  分别向两份名单追加。关注转屏蔽会保留原备注并给撤销标识；取消关注/解除屏蔽、
+  旧同步包冲突和旧名单交集都不会静默覆盖。旧的 `watchlist` 与 `blacklist`
+  同时含某仓库时，先列为 `conflict`，用 `--resolve-conflict` 逐项选择。
+- 本地服务 v2 的写入、页面重绘、临时离线操作分开报告。写入先原子落盘，再由
+  合并协调器重绘；忙时新操作继续保存，当前轮结束后用最新名单补绘一次，HTTP
+  请求等到对应 revision 的页面出来才返回。重绘失败会明确说“已写盘、页面未更新”。
+- 新增/更新的命令：
+
+```bash
+python github-daily/scripts/run_daily.py --undo-last
+python github-daily/scripts/run_daily.py --list-conflicts
+python github-daily/scripts/run_daily.py --resolve-conflict owner/name watch   # 或 block / normal
+python github-daily/scripts/run_daily.py --sync-preview sync.json   # 只读预览
+python github-daily/scripts/run_daily.py --sync-apply sync.json     # 只应用安全项
 ```
 
-- 把这段贴到对话里，我会逐条执行 `--block` / `--watch`，把这台机器的名单对齐到清单
-- 服务不可用时，× / ☆ 的复制模式仍保留：× 复制 `屏蔽 owner/name`、☆ 复制 `关注 owner/name`
+- 页面的“一键复制同步”现在复制带 `base` 基线、`desired` 目标与 `revision`
+  的第 2 版 JSON 同步包；另存文件后，在另一设备先预览再应用。旧包尝试改某个
+  本机已改成不同状态的仓库时会列为冲突，**不会覆盖**；需要先用 `--watch` /
+  `--block` / `--unwatch` / `--unblock` 明确选择。同步包不含备注正文或凭证。
+- 服务不可用时页面把操作放进本浏览器待同步区（localStorage），状态栏明确写
+  “仅暂存，尚未写入日报名单”，可复制对应命令或点“确认写入待同步操作”。
+  恢复写入时逐项核对离线点击看到的状态；磁盘已被别的操作改过的项报冲突并
+  保留本机选择。纯外链条目仍按 URL 进入 `muted_links.json`，不伪装成仓库。
+- 页面改用同一来源的 `server_port`，修改本地服务端口后按钮请求仍指向正确端口，
+  不再写死 8765。**旧版本地服务进程不会热加载新代码，本次升级后需手动重启一次**
+  （`python github-daily/scripts/local_server.py`）；以后生成日报会按新版本自动拉起。
 
-同步是**手动的一次性动作**（静态文件不可能自动联网同步）；第一行带日期，便于确认是哪天拍的快照。
+### R2 拓展候选补位试验（默认关闭）
+
+- 只影响“新项目速报、求贡献榜、HelloGitHub”三栏选哪些条目：保留本次接口已经
+  返回的候选，在屏蔽、关注和重复过滤之后，从同批候选中补位；近期 5 个成功
+  发布日内展示过的仓库后置。每栏最多 5 条，不够就少放，三榜与关注区顺序不变。
+- **不翻页、不新增 API 调用**。对照（旧版）与试验（补位）用同批候选离线各算
+  一遍，计数写入 `exposure_history.json`，只看最终实际展示，不把后台扫描过或
+  按钮重绘当作曝光。首次成功写出当日日报才记录一次，同日重绘/重跑不覆盖。
+- 开关存在 `settings.json`，缺省 `false`；环境变量 `GITHUB_DAILY_R2_REFILL=1/0`
+  可临时覆盖。切换后需重绘才在页面上生效：
+
+```bash
+python github-daily/scripts/run_daily.py --r2-refill status
+python github-daily/scripts/run_daily.py --r2-refill on
+python github-daily/scripts/run_daily.py --no-fetch     # 让当前页切到试验组
+python github-daily/scripts/run_daily.py --r2-report    # 最近10个发布日本地汇总
+python github-daily/scripts/run_daily.py --r2-refill off
+```
+
+### R3 只讲有证据的变化
+
+- `watch_facts.json`（schema 3，按日期与抓取批次绑定）分别记录：上次上三榜、
+  上次在任一模块出现、上次成功核实事实的时间。API 的元数据、最新正式 Release、
+  自上次成功核实以来的提交三者完整才标“已核实”；任一关键来源失败标“本次未核实”，
+  并保留旧的 `last_success_check` 基线，不会声称“没有变化”。
+- 只有“本期核实到新版本或新提交 + `changes_date` 是本期”的手写更新说明才显示为
+  “这段时间更新”；往期 `changes` 不再展示、不再排在关注区最前。缺手写说明时，
+  只有本次核实到的新版本才从版本说明提取要点，安装/快速开始/致谢等章节跳过。
+  只有星数变化、同一 `release.id` 重复出现，都不算更新证据。首次建立基线也不
+  用来声称“上次以后有变化”。
+- 日报真正写出后才更新 `data/watch_state.json` 并推进成功核实基线；缺当天建议、
+  有变化但缺更新说明、本次未核实会进入待复核并打印在交付回报里。助手补写
+  `note/note_date`、`changes/changes_date` 后跑 `--no-fetch` 即可清除对应待办。
+  纯拓展项目也曾出现过的，同样有准确的上次展示时间；取消关注后停止记忆。
+
+### 隔离自测
+
+```bash
+python -X utf8 github-daily\tests\selftest_r0123.py
+```
+
+测试只复制源码到临时目录、使用合成快照/假 API/临时端口，覆盖空榜恢复、
+有效全过滤、状态机与同步合并、本地 HTTP 并发写入和失败重绘、R2 A/B 计数、
+R3 证据分级与补写闭环。不会读写本目录的 `data/` 或凭证。
 
 ## 差异是怎么算的
 
@@ -234,7 +328,7 @@ github-daily 名单同步（2026-11-16）
 
 ## 拓展发现（星数之外）
 
-日报末尾有一块「拓展发现」，7 个模块各自独立取数，任何一个源挂了只影响自己那一格，报告里标「暂时取不到」。
+日报末尾有一块「拓展发现」，8 个模块各自独立取数，任何一个源挂了只影响自己那一格，报告里标「暂时取不到」。
 
 | 模块 | 数据源 | 口径 | 为什么加 |
 | --- | --- | --- | --- |
@@ -339,5 +433,10 @@ schedule_delete(id=...)                        # 取消
 
 ```bash
 python github-daily\tests\selftest_diff.py      # 差异算法（8 项）
-python github-daily\tests\selftest_output.py    # 交付自检（35 项，含排序/黑名单/关注名单/同步区块断言）
+python github-daily\tests\selftest_output.py    # 在完整交付副本上做结构/注解/排序等自检
+python -X utf8 github-daily\tests\selftest_r0123.py  # R0–R3 隔离回归；只用合成数据
 ```
+
+`selftest_output.py` 默认读取当前目录下的 `github-daily/data`，应在完整交付数据上运行；
+想在不碰真实名单/日报的情况下验证，可把源码和合成数据放进临时目录后在那个目录运行。
+`selftest_r0123.py` 会自行创建临时副本，只复制源码、不读本目录的 `data/` 或凭证。

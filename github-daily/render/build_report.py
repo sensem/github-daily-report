@@ -46,6 +46,9 @@ import tempfile
 from datetime import datetime
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from watch_tracking import current_changes, is_verified
+
 ORDER = ["daily", "weekly", "monthly"]
 
 PERIOD_ICON = ('<svg viewBox="0 0 16 16" class="ic" aria-hidden="true"><path d="M8 .25a.75.75 0 0 1 '
@@ -95,7 +98,7 @@ def _clean_multi(s):
 # 卡片
 # --------------------------------------------------------------------------
 
-def _period_span(r, period_label, period_key=""):
+def _period_span(r, period_label, period_key="", first=False):
     """星数怎么显示：日榜优先用 star_3d（近N日快照差），其余用 GitHub 的窗口数字。"""
     st = r.get("star_3d") or {}
     delta = st.get("delta")
@@ -108,7 +111,8 @@ def _period_span(r, period_label, period_key=""):
     stars = _fmt(r.get("period_stars"))
     title = ""
     if period_key == "daily":
-        title = ' title="今天首次进榜，暂无基线，显示 GitHub 当日数据"'
+        reason = "今天首次进榜，暂无基线" if first else "缺少可比的星数基线"
+        title = f' title="{reason}，显示 GitHub 当日数据"'
     return '<span class="period-up"%s>%s%s +%s</span>' % (title, PERIOD_ICON, period_label, stars)
 
 
@@ -132,7 +136,7 @@ def _block_button(key):
 def build_card(r, annotations, period_label, period_key, added, first_time,
                watched, stats):
     key = f"{r['owner']}/{r['name']}"
-    ann = annotations.get("repos", {}).get(key, {})
+    ann = annotations.get("repos", {}).get(key.lower(), {})
     intro = _clean_multi(ann.get("intro", "")) if ann else ""
     tags = ann.get("tags", []) if ann else []
     intro_html = (_esc(intro) if intro
@@ -146,7 +150,7 @@ def build_card(r, annotations, period_label, period_key, added, first_time,
 
     lang = _esc(r.get("lang") or "—")
     repo_label = f"{_esc(r['owner'])}<span class=\"slash\">/</span>{_esc(r['name'])}"
-    stat_html = _stat_span(stats[key]) if key in stats else ""
+    stat_html = _stat_span(stats[key.lower()]) if key.lower() in stats else ""
 
     return f"""
             <li class="card">
@@ -155,7 +159,7 @@ def build_card(r, annotations, period_label, period_key, added, first_time,
               <p class="intro">{intro_html}</p>
               <div class="tags">{tags_html}</div>
               <div class="meta">
-                {_period_span(r, period_label, period_key)}
+                {_period_span(r, period_label, period_key, first=key in first_time)}
                 <span class="dim">{STAR_ICON}{_fmt(r.get("total_stars"))} 星</span>
                 <span class="dim">{FORK_ICON}{_fmt(r.get("forks"))} 分支</span>
                 {stat_html}
@@ -241,7 +245,7 @@ def _watch_html(facts, watchlist, today, annotations, appearances=None,
     items = []
     for repo, f in facts.items():
         ev = f.get("evidence") or {}
-        verified = bool(f.get("check_verified") or ev.get("verified"))
+        verified = is_verified(f)
         chips = []
         last_board = f.get("last_board_seen") or f.get("last_seen")
         if last_board:
@@ -257,12 +261,18 @@ def _watch_html(facts, watchlist, today, annotations, appearances=None,
             chips.append("星 %+d" % f["star_delta"])
         if verified and f.get("commits") is not None:
             span = ("自 %s " % f["commits_since"]) if f.get("commits_since") else ""
-            chips.append("%s提交 %s 次"
-                         % (span, "100+" if f["commits"] >= 100 else f["commits"]))
+            if f.get("baseline_source") == "first_observation":
+                span = "自首次观测 %s " % f["baseline_at"]
+            chips.append("%s提交 %s 次" % (span, f["commits"]))
+            until = f.get("commits_until_at")
+            if until and until != f.get("checked_at"):
+                chips.append("提交核实至 %s" % until)
+        elif f.get("commit_cursor") and not f["commit_cursor"].get("complete"):
+            chips.append("待续查第 %d 页" % f["commit_cursor"]["next_page"])
         if verified and f.get("pushed_at"):
             chips.append("最近推送 %s" % f["pushed_at"][:10])
         rel = f.get("release") or {}
-        if rel.get("tag"):
+        if rel.get("tag") and ev.get("release_status", "ok") == "ok":
             if ev.get("release_new"):
                 chips.append("新版本 %s（%s）" % (rel["tag"], (rel.get("at") or "")[:10]))
             else:
@@ -293,13 +303,8 @@ def _watch_html(facts, watchlist, today, annotations, appearances=None,
             advice = "<i style='color:#8a6d1f'>建议待补：说明这段时间有哪些重大更新、值不值得看</i>"
 
         changes = entry.get("changes") or ""
-        changes_date = entry.get("changes_date") or ""
-        # 只有“本期核实到证据 + 本期写的更新说明”才能当作这段时间更新。
-        # 旧 changes 无论写得多好，都不是本期的证据，更不能参与排序。
-        valid_changes = bool(changes and changes_date == today and verified
-                             and ev.get("has_changes") and not ev.get("first_baseline"))
         block = ""
-        if valid_changes:
+        if current_changes(entry, f, today):
             block = "<p class='changes'><b>这段时间更新：</b>%s</p>" % _esc(changes)
         else:
             excerpt = _release_excerpt(f)
@@ -315,7 +320,7 @@ def _watch_html(facts, watchlist, today, annotations, appearances=None,
             cls = "evidence ok" if verified else "evidence unverified"
             evidence_html = "<p class='%s'><b>核实：</b>%s</p>" % (cls, _esc(summary))
 
-        what = ((ann.get(repo) or {}).get("intro") or "").strip() or (f.get("description") or "").strip()
+        what = ((ann.get(repo.lower()) or {}).get("intro") or "").strip() or (f.get("description") or "").strip()
         if len(what) > 140:
             what = what[:138].rstrip() + "…"
         what_html = ("<p class='what'><b>是什么：</b>%s</p>" % _esc(what)) if what else ""
@@ -341,16 +346,17 @@ def _watch_html(facts, watchlist, today, annotations, appearances=None,
 def build_section(repos, annotations, period_key, label, added, first_time,
                   blacklist, watched, stats, watch_facts, watchlist, today,
                   display_counts=None):
-    cards, blocked, section_keys = [], [], set()
+    cards, blocked = [], []
+    blacklist = {k.lower() for k in blacklist}
+    watched = {k.lower() for k in watched}
     watched_out = 0
     for r in repos:
         key = f"{r['owner']}/{r['name']}"
-        section_keys.add(key)
-        if key in blacklist:
+        if key.lower() in blacklist:
             if key not in blocked:
                 blocked.append(key)
             continue
-        if key in watched:
+        if key.lower() in watched:
             watched_out += 1          # 已关注的统一挪到末尾的「关注项目动态」
             continue
         card = build_card(r, annotations, label, period_key, added, first_time, watched, stats)
@@ -365,8 +371,7 @@ def build_section(repos, annotations, period_key, label, added, first_time,
     zero_html = ""
     if not cards:
         raw_n = len(repos)
-        blocked_n = sum(1 for r in repos if f"{r['owner']}/{r['name']}" in blacklist)
-        watched_n = sum(1 for r in repos if f"{r['owner']}/{r['name']}" in watched)
+        blocked_n, watched_n = len(blocked), watched_out
         remaining_n = raw_n - blocked_n - watched_n
         if raw_n and remaining_n == 0 and (blocked_n or watched_n):
             jump = ""
@@ -414,7 +419,7 @@ def _disc_card(item, tag, watched, ann, zh=""):
     else:
         buttons = ""
 
-    entry = (ann or {}).get(key) or {}
+    entry = (ann or {}).get(key.lower()) or {}
     intro = _clean_multi(entry.get("intro") or "")
     if not intro and zh:
         intro = _clean_multi(zh)
@@ -459,6 +464,8 @@ def _disc_module(title, sub, items, tag, watched, ann, empty_text, notes=None):
 
 def _appearances(ctx):
     """关注项目今天出现在哪几个模块里：三榜 + 七个拓展模块。"""
+    if "appearances" in ctx:
+        return ctx["appearances"]
     snap = ctx.get("snap") or {}
     disc = (ctx.get("discover") or {}).get("modules") or {}
     out = {}
@@ -491,12 +498,8 @@ def build_watch_section(facts, watchlist, today, annotations, appearances):
         # 未核实第三。旧 changes / 过日期说明不能继续占据置前位置。
         entry = cfg.get(k) or {}
         fact = facts.get(k) or {}
-        ev = fact.get("evidence") or {}
-        verified = bool(fact.get("check_verified") or ev.get("verified"))
-        current_change = bool(entry.get("changes") and entry.get("changes_date") == today
-                              and verified and ev.get("has_changes")
-                              and not ev.get("first_baseline"))
-        group = 0 if current_change else (1 if verified else 2)
+        verified = is_verified(fact)
+        group = 0 if current_changes(entry, fact, today) else (1 if verified else 2)
         return (group, -len(appearances.get(k) or []), k)
 
     ordered = sorted(facts, key=sortkey)
@@ -525,8 +528,8 @@ def build_discover(discover, watchlist=None, blacklist=None, annotations=None,
                 '<p class="empty" data-discover-status="failed">'
                 '拓展发现本次未取得（%s）；没有沿用旧缓存，三榜不受影响。</p></section>'
                 % _esc(discover.get("error") or "接口失败"))
-    watched = set((watchlist or {}).get("repos", {}))
-    blocked = set(blacklist or ())
+    watched = {k.lower() for k in (watchlist or {}).get("repos", {})}
+    blocked = {k.lower() for k in (blacklist or ())}
     ann = (annotations or {}).get("repos", {})
     notes = community_notes or {}
     muted_set = set(muted or ())
@@ -534,12 +537,12 @@ def build_discover(discover, watchlist=None, blacklist=None, annotations=None,
     def prep(name):
         m = mods.get(name) or {}
         items = (m.get("items") or []) if m.get("ok") else []
-        m["_had_items"] = bool(items)
+        m["_had_items"] = bool(items) or m.get("_had_items", False)
         out = []
         for it in items:
             key = it.get("key")
             # 黑名单：刚在页面点掉的，缓存里还在，渲染时再过滤一次
-            if key and (key in blocked or key in watched):
+            if key and (key.lower() in blocked or key.lower() in watched):
                 continue
             if it.get("url") in muted_set:
                 continue
@@ -646,39 +649,25 @@ def build_discover(discover, watchlist=None, blacklist=None, annotations=None,
 
 
 def build_sync_block(blacklist, watchlist, day, revision=0, states=None, conflicts=None,
-                     server_port=8765):
-    """页脚后面的名单状态与跨设备同步。
-
-    页面嵌入的是某一版的基线（revision + 两份名单）；现场点击先走状态机，
-    离线点击只留作 pending。同步包带上 base 和 desired，另一方据此三方合并。
-    """
-    blacklist_keys = sorted((blacklist or {}).get("repos", {}))
-    watch_keys = sorted((watchlist or {}).get("repos", {}))
-    conflict_keys = sorted(conflicts or [])
-    if states is None:
-        states = {}
-        states.update({k: "block" for k in blacklist_keys})
-        states.update({k: "watch" for k in watch_keys})
+                     server_port=8765, instance="", history_id=None):
+    """仅嵌入实例、版本标识和计数，完整名单仅在同源交互页按需获取。"""
     lists = {
-        "date": day,
-        "revision": int(revision or 0),
-        "blacklist": blacklist_keys,
-        "watch": watch_keys,
-        "conflicts": conflict_keys,
-        "states": states,
-        "server_port": int(server_port or 8765),
+        "date": day, "revision": int(revision or 0), "history_id": history_id,
+        "watch_count": len((watchlist or {}).get("repos", {})),
+        "block_count": len((blacklist or {}).get("repos", {})),
+        "server_port": int(server_port or 8765), "instance": instance,
     }
     payload = json.dumps(lists, ensure_ascii=False).replace("</", "<\\/")
     conflict_html = ""
-    if conflict_keys:
-        conflict_html = ('<div class="gd-conflict" role="alert"><b>旧名单冲突 %d 个，尚未自动清理：</b>%s'
-                         '。请逐项使用命令行 --resolve-conflict owner/name watch|block|normal 明确选择。</div>'
-                         % (len(conflict_keys), _esc("、".join(conflict_keys))))
+    if conflicts:
+        conflict_html = ('<div class="gd-conflict">有 %d 个旧名单冲突，请用 --list-conflicts 查看。</div>'
+                         % len(conflicts))
     return (
         '<script id="gd-lists">window.__GD_LISTS__ = ' + payload + ';</script>'
         '<div class="gd-status" id="gd-status" role="status" aria-live="polite">'
         '<span id="gd-status-text">已加载名单 r%d；点击后的写入结果会显示在这里。</span>'
         '<span class="gd-status-actions">'
+        '<button type="button" class="gd-mini" id="gd-rebuild" hidden>离线重绘</button>'
         '<button type="button" class="gd-mini" id="gd-flush" hidden>确认写入待同步操作</button>'
         '<button type="button" class="gd-mini" id="gd-copy-pending" hidden>复制待同步命令</button>'
         '<button type="button" class="gd-mini gd-quiet" id="gd-discard" hidden>丢弃待同步</button>'
@@ -687,10 +676,91 @@ def build_sync_block(blacklist, watchlist, day, revision=0, states=None, conflic
         '<div class="sync" id="gd-sync">'
         '<div class="sync-h">名单同步 · 跨设备</div>'
         '<p class="sync-p" id="gd-sync-info">正在统计当前名单…</p>'
-        '<button type="button" class="sync-btn" id="gd-sync-btn">一键复制同步</button>'
-        '<span class="sync-tip">复制的是带基线的 v2 同步包：先 --sync-preview，再 --sync-apply；冲突不会静默覆盖</span>'
+        '<button type="button" class="sync-btn" id="gd-sync-btn">复制完整名单</button>'
+        '<span class="sync-tip">仅在本机交互页复制已保存的名单，不含备注。导入前请先 --sync-preview；增量同步使用 --sync-base。</span>'
+        '<div id="gd-unsaved" role="alert" hidden>'
+        '<p>以下操作未暂存。离开前请复制命令，执行前先核对本机名单。</p>'
+        '<pre id="gd-unsaved-text"></pre>'
+        '<button type="button" class="gd-mini" id="gd-copy-unsaved">复制未暂存命令</button></div>'
+        '<details id="gd-muted" hidden><summary>管理已隐藏的外链</summary>'
+        '<p class="sync-p" id="gd-muted-info" role="status"></p>'
+        '<ul id="gd-muted-list"></ul></details>'
         '</div>'
     )
+
+
+def share_report(snap):
+    """正向白名单构建可分享文件，仅使用三榜公开字段，不读取名单和注解。"""
+    date = _esc(snap["fetched_at"][:10])
+    parts = [f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>GitHub 趋势日报 · {date} · 分享版</title>
+<style>body{{font:16px/1.65 system-ui,sans-serif;margin:2em auto;padding:0 1.25em;
+max-width:850px;color:#183e40;overflow-wrap:anywhere}}a{{color:#06695f;font-weight:bold}}
+small{{display:block;color:#537278}}li{{padding:10px 0;border-bottom:1px solid #dde6e4}}
+p{{margin:3px 0}}h2{{margin-top:1.6em}}</style></head><body>
+<header>GitHub Trending · {date} · 分享版<h1>GitHub 趋势日报</h1></header>"""]
+    for period, title in zip(ORDER, ("今日热门", "本周热门", "本月热门")):
+        parts.append("<h2>%s</h2><ol>" % title)
+        for row in snap["periods"][period]["repos"]:
+            key = _esc(row["owner"] + "/" + row["name"])
+            parts.append('<li><a href="https://github.com/%s" rel="noreferrer">%s</a>'
+                         '<small>%s · %s 星</small><p>%s</p></li>' %
+                         (key, key, _esc(row.get("lang") or "—"), _fmt(row.get("total_stars")),
+                          _esc(row.get("description") or "")))
+        parts.append("</ol>")
+    return "".join(parts) + "</body></html>"
+
+
+def validate_delivery(ctx, path):
+    """提交前读取本批临时文件。只检查交付结构，不要求首轮已补齐中文注解。"""
+    from bs4 import BeautifulSoup
+
+    html_text = path.read_text(encoding="utf-8")
+    snap = ctx["snap"]
+    stamp = snap["fetched_at"]
+    day = stamp[:10]
+    if (ctx["batch_id"] != stamp or ctx["date"] != day or path.name != day + ".html"
+            or not html_text.rstrip().endswith("</html>")):
+        raise ValueError("日报批次、日期或页面结尾不完整")
+    doc = BeautifulSoup(html_text, "html.parser")
+    footer = doc.select("footer")
+    if (len(footer) != 1 or stamp not in footer[0].get_text()
+            or len(doc.select('[id="diff"]')) != 1 or ctx["diff_html"] not in html_text):
+        raise ValueError("日报抓取时间或差异区块与本批不一致")
+    for script in ("gd-lists", "daily-ext-js", "gd-image"):
+        if len(doc.select('script[id="%s"]' % script)) != 1:
+            raise ValueError("交互脚本缺失或重复 " + script)
+    marker = re.search(r'window\.__GD_LISTS__ = (\{.*?\});</script>', html_text)
+    info = json.loads(marker.group(1)) if marker else {}
+    blocked = {k.lower() for k in ctx["blacklist"]}
+    watched = {k.lower() for k in ctx["watchlist"]["repos"]}
+    if (info.get("revision") != ctx["list_revision"] or info.get("date") != day
+            or info.get("history_id") != ctx.get("list_history_id")
+            or info.get("instance") != ctx["instance"] or info.get("watch_count") != len(watched)
+            or info.get("block_count") != len(blocked)):
+        raise ValueError("交互页与本批名单不一致")
+
+    for period in ORDER:
+        sections = doc.select('section[id="%s"]' % period)
+        if len(sections) != 1:
+            raise ValueError("缺少或重复榜单 " + period)
+        section = sections[0]
+        keys = [row["owner"] + "/" + row["name"] for row in snap["periods"][period]["repos"]]
+        visible = [key for key in keys if key.lower() not in blocked | watched]
+        actual = [a.get("href") for a in section.select("a.repo")]
+        empty = section.select('[data-zero-reason="filtered"]')
+        if (not keys or len(visible) != ctx["display_counts"][period]["remaining"]
+                or len(section.select("li.card")) != len(visible)
+                or sorted(actual) != sorted("https://github.com/" + key for key in visible)
+                or len(empty) != int(not visible)):
+            raise ValueError("榜单卡片、仓库链接或全过滤提示不完整 " + period)
+
+    share = (path.parent.parent / "share" / path.name).read_text(encoding="utf-8")
+    if (share != share_report(snap)
+            or re.search(r"<(?:script|button|iframe|form)\b|__GD_LISTS__", share, re.I)):
+        raise ValueError("分享版与原始三榜不一致或含有交互内容")
 
 
 def main():
@@ -699,6 +769,7 @@ def main():
     ap.add_argument("--annotations", required=True)
     ap.add_argument("--template", required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--share", help="只含原始三榜的静态分享版")
     args = ap.parse_args()
 
     ctx = json.load(open(args.context, encoding="utf-8"))
@@ -711,7 +782,8 @@ def main():
     added_by = ctx.get("added") or {}
     first_time = set(ctx.get("first_time") or [])
     blacklist = set(ctx.get("blacklist") or [])
-    stats = ctx.get("stats") or {}
+    stats = {k.lower(): v for k, v in (ctx.get("stats") or {}).items()}
+    annotations["repos"] = {k.lower(): v for k, v in annotations.get("repos", {}).items()}
     watchlist = ctx.get("watchlist") or {}
     watch_facts = ctx.get("watch_facts") or {}
     watched = set((watchlist or {}).get("repos", {}))
@@ -738,6 +810,8 @@ def main():
 
     total = sum(len(periods[k].get("repos", [])) for k in periods)
 
+    unique = len({(repo["owner"].lower(), repo["name"].lower())
+                  for p in periods.values() for repo in p["repos"]})
     fills = {
         "{{REPORT_DATE}}": report_date,
         "{{FETCHED_AT}}": _esc(fetched),
@@ -747,18 +821,24 @@ def main():
                                 ctx.get("community_notes"), ctx.get("muted_links")),
         "{{WATCH}}": build_watch_section(watch_facts, watchlist, day, annotations,
                                         _appearances(ctx)),
-        "{{TOTAL_REPOS}}": str(total),
+        "{{TOTAL_REPOS}}": str(unique),
+        "{{TOTAL_SLOTS}}": str(total),
         "{{DIFF}}": ctx.get("diff_html") or "",
         "{{SYNC_BLOCK}}": build_sync_block(
             {"repos": {k: 1 for k in blacklist}}, watchlist, day,
             revision=ctx.get("list_revision", 0),
+            history_id=ctx.get("list_history_id"),
             states=ctx.get("list_states") or {},
             conflicts=ctx.get("list_conflicts") or [],
-            server_port=ctx.get("server_port") or 8765),
+            server_port=ctx.get("server_port") or 8765, instance=ctx.get("instance", "")),
     }
-    out = template
-    for k, v in fills.items():
-        out = out.replace(k, v)
+    # 只展开模板自身的占位符，外部正文中形似 {{WATCH}} 的文本保持原样。
+    token = re.compile(r"\{\{[A-Z_]+\}\}")
+    slots = token.findall(template)
+    invalid = [key for key in fills if slots.count(key) != (2 if key == "{{REPORT_DATE}}" else 1)]
+    if invalid or set(slots) - set(fills):
+        raise ValueError("模板占位符缺失、重复或未知 " + ", ".join(sorted(set(invalid) | (set(slots) - set(fills)))))
+    out = token.sub(lambda match: fills[match.group()], template)
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -779,7 +859,11 @@ def main():
         except OSError:
             pass
         raise
-    print(f"已生成 {args.out}（{total} 个仓库）")
+    if args.share:
+        dest = Path(args.share)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(share_report(snap), encoding="utf-8")
+    print(f"已生成 {args.out}（{total} 个榜位，{unique} 个仓库）")
     return 0
 
 

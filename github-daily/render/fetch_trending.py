@@ -80,19 +80,34 @@ def fetch(url, retries=3, backoff=2.0):
     raise RuntimeError(f"抓取失败 {url}: {last}")
 
 
-def parse_period(html, period):
+def parse_period(html, period, *, audit=None):
     soup = BeautifulSoup(html, "html.parser")
     articles = soup.select("article.Box-row")
+    recognized = {id(a) for a in articles}
+    # 从榜单容器独立取候选行和仓库标题。只数 article.Box-row 会把换标签的行
+    # 同时从解析结果和审计分母中漏掉。页面其他区域也可能使用 Box-row。
+    containers = {id(a.parent): a.parent for a in articles}
+    rows, titles = set(), set()
+    for parent in containers.values():
+        rows.update(id(row) for row in parent.select(".Box-row") if row.parent is parent)
+        titles.update(id(link) for link in parent.select("h2 a")
+                      if re.fullmatch(r"/[^/?#]+/[^/?#]+/?", link.get("href") or ""))
+    unknown = [row for row in soup.select("article")
+               if id(row) not in recognized and row.select_one("h2 a")]
+    if unknown or rows != recognized:
+        raise ValueError(f"{period} 榜单行结构变化，拒绝部分解析")
+    if audit is not None:
+        audit["row_count"] = len(rows)
     repos = []
-    for art in articles:
-        a = art.select_one("h2 a")
-        if not a:
-            continue
-        href = a.get("href") or ""
-        parts = [p for p in href.strip("/").split("/") if p]
-        if len(parts) < 2:
-            continue
-        owner, name = parts[0], parts[1]
+    for index, art in enumerate(articles, 1):
+        links = art.select("h2 a")
+        if len(links) != 1:
+            raise ValueError(f"{period} 第 {index}/{len(rows)} 行仓库标题数量异常，拒绝部分解析")
+        a = links[0]
+        if id(a) not in titles:
+            raise ValueError(f"{period} 第 {index}/{len(rows)} 行仓库链接无效，拒绝部分解析")
+        titles.remove(id(a))
+        owner, name = a.get("href").strip("/").split("/")
 
         desc_el = art.select_one("p")
         desc = _clean(desc_el.get_text()) if desc_el else None
@@ -123,6 +138,8 @@ def parse_period(html, period):
                 "description": desc,
             }
         )
+    if titles or len(repos) != len(rows):
+        raise ValueError(f"{period} 仓库标题与榜单行数不符，拒绝部分解析")
     return repos
 
 
@@ -168,10 +185,13 @@ def main():
         url = BASE if not since else f"{BASE}?since={since}"
         print(f"抓取 {label_cn}({p}) …")
         html = fetch(url)
+        audit = {}
+        repos = parse_period(html, p, audit=audit)
         periods[p] = {
             "range": label_txt,
             "label": label_cn,
-            "repos": parse_period(html, p),
+            "repos": repos,
+            "row_count": audit["row_count"],
         }
         print(f"  -> {len(periods[p]['repos'])} 个仓库")
 

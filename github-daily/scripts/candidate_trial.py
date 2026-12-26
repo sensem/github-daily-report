@@ -9,7 +9,6 @@ HelloGitHub 三栏的“选哪些条目”，不增加请求、不翻页、不�
 from __future__ import annotations
 
 import copy
-import json
 import os
 from datetime import datetime
 from pathlib import Path
@@ -18,6 +17,7 @@ import state_store
 
 SETTINGS_FILE = "settings.json"
 EXPOSURE_FILE = "exposure_history.json"
+LATEST_VALID_FILE = "exposure_latest.json"
 TRIAL_MODULES = ("new_repos", "help_wanted", "hellogithub")
 ALL_MODULES = ("new_repos", "help_wanted", "pypi", "npm", "hn",
                "lobsters", "producthunt", "hellogithub")
@@ -29,16 +29,15 @@ MODULE_LABELS = {
 DEMOTE_DAYS = 5
 
 
-def _load_json(path, default):
-    try:
-        with open(path, encoding="utf-8-sig") as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return copy.deepcopy(default)
-
-
 def _truthy(value):
     return str(value).strip().lower() in ("1", "true", "yes", "on", "enabled")
+
+
+def _settings(path):
+    doc = state_store.read_document(path, {})
+    if not isinstance(doc.get("r2_refill", False), bool):
+        raise state_store.StateError("bad_state", "settings.json 的 r2_refill 应为布尔值，已停止写入", 500)
+    return doc
 
 
 def r2_enabled(data_dir):
@@ -46,34 +45,69 @@ def r2_enabled(data_dir):
     env = os.environ.get("GITHUB_DAILY_R2_REFILL")
     if env is not None and str(env).strip() != "":
         return _truthy(env)
-    settings = _load_json(Path(data_dir) / SETTINGS_FILE, {})
-    return bool(settings.get("r2_refill")) if isinstance(settings, dict) else False
+    return _settings(Path(data_dir) / SETTINGS_FILE).get("r2_refill", False)
 
 
 def set_r2_enabled(data_dir, enabled):
     data_dir = Path(data_dir)
     with state_store.data_lock(data_dir):
         path = data_dir / SETTINGS_FILE
-        doc = _load_json(path, {})
-        if not isinstance(doc, dict):
-            doc = {}
+        doc = _settings(path)
         doc["r2_refill"] = bool(enabled)
         doc["r2_updated_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
         state_store.atomic_write_json(path, doc)
     return doc
 
 
-def load_exposure_history(path):
-    doc = _load_json(Path(path), {"schema": 1, "publications": []})
-    if not isinstance(doc, dict) or not isinstance(doc.get("publications"), list):
-        return {"schema": 1, "publications": []}
+def _valid_exposure(pub):
+    if not isinstance(pub, dict) or not isinstance(pub.get("date"), str):
+        return False
+    try:
+        datetime.strptime(pub["date"], "%Y-%m-%d")
+    except ValueError:
+        return False
+    for group in (pub.get("modules"), pub.get("external_links", {})):
+        if not isinstance(group, dict) or not all(
+                isinstance(keys, list) and all(isinstance(key, str) for key in keys)
+                for keys in group.values()):
+            return False
+    return isinstance(pub.get("valid", False), bool) and isinstance(pub.get("r2", {}), dict)
+
+
+def _read_exposure(path):
+    path = Path(path)
+    doc = state_store.read_document(path, {"schema": 1, "publications": []})
+    pubs = doc.get("publications")
+    if (doc.get("schema", 1) != 1 or not isinstance(pubs, list)
+            or not all(_valid_exposure(p) for p in pubs)
+            or len({p["date"] for p in pubs}) != len(pubs)):
+        raise state_store.StateError("bad_state", "%s 曝光历史结构错误，已停止写入" % path.name, 500)
     return doc
+
+
+def load_exposure_history(path):
+    """首发历史只追加。当天后续有效展示单独保存，读取时合并。"""
+    path = Path(path)
+    history = _read_exposure(path)
+    history["latest_valid"] = _read_exposure(path.with_name(LATEST_VALID_FILE))["publications"]
+    return history
+
+
+def effective_publications(history, *, verified_only=False):
+    # 旧记录缺少来源完整性标记，可用于回忆出现时间，不能作为完整试验样本。
+    by_date = {}
+    for group in ("publications", "latest_valid"):
+        for pub in (history or {}).get(group, []):
+            if not isinstance(pub, dict) or not pub.get("date"):
+                continue
+            if pub.get("valid", not verified_only) is True:
+                by_date[pub["date"]] = pub
+    return [by_date[day] for day in sorted(by_date)]
 
 
 def recent_exposure_keys(history, before_date, days=DEMOTE_DAYS):
     """最近 N 个**成功发布日**的拓展展示仓库；同日重绘不包含在内。"""
-    pubs = [p for p in (history or {}).get("publications", [])
-            if isinstance(p, dict) and p.get("date") and p.get("date") < before_date]
+    pubs = [p for p in effective_publications(history) if p["date"] < before_date]
     dates = sorted({p["date"] for p in pubs})[-days:]
     wanted = set(dates)
     keys = set()
@@ -116,7 +150,7 @@ def _control_select(raw_mod, blocked, watched, muted, module_id):
             preselected.append(it)
         evaluated = []
         for it in preselected:
-            key = it.get("key")
+            key = (it.get("key") or "").lower()
             if key in blocked:
                 declined("blocked")
             elif key in watched:
@@ -127,7 +161,7 @@ def _control_select(raw_mod, blocked, watched, muted, module_id):
                 evaluated.append(it)
         return evaluated, {"preselected": preselected}, reasons
     for it in candidates:
-        key = it.get("key")
+        key = (it.get("key") or "").lower()
         if not key:
             declined("invalid_identity")
             continue
@@ -140,7 +174,7 @@ def _control_select(raw_mod, blocked, watched, muted, module_id):
     # 旧版没看“近期重复”，也没有从第 6 个候选补位。
     evaluated = []
     for it in preselected:
-        key = it.get("key")
+        key = (it.get("key") or "").lower()
         if key in watched:
             declined("watched")
         elif it.get("url") in muted:
@@ -166,7 +200,7 @@ def _treatment_select(raw_mod, blocked, watched, muted, board_keys, fixed_keys,
     if not raw_mod.get("ok", True):
         return [], {"preselected": []}, reasons
     for index, it in enumerate(candidates):
-        key = it.get("key")
+        key = (it.get("key") or "").lower()
         if not key:
             declined("invalid_identity")
             continue
@@ -192,11 +226,11 @@ def _treatment_select(raw_mod, blocked, watched, muted, board_keys, fixed_keys,
             continue
         eligible.append((index, it))
     # stable sort：未在最近 5 个成功发布日展示过的优先，其余保持取回顺序。
-    eligible.sort(key=lambda pair: (1 if pair[1].get("key") in recent_seen else 0, pair[0]))
+    eligible.sort(key=lambda pair: (1 if pair[1]["key"].lower() in recent_seen else 0, pair[0]))
     chosen = [it for _idx, it in eligible[:5]]
     # 关注来源：如果它没被关注，会在本栏前 5 中被展示，则保留原来源。
     with_watched = sorted(eligible + watched_eligible,
-                          key=lambda pair: (1 if pair[1].get("key") in recent_seen else 0, pair[0]))
+                          key=lambda pair: (1 if pair[1]["key"].lower() in recent_seen else 0, pair[0]))
     return chosen, {"preselected": [it for _idx, it in with_watched[:5]],
                     "eligible_count": len(eligible),
                     "demoted_available": sum(1 for _idx, it in eligible
@@ -219,10 +253,10 @@ def select_discover(discover, snap, blacklist_doc, watchlist_doc, muted_links,
                                  "reason": "discover_unavailable"}
         return selected, {"enabled": bool(enabled), "available": False}
 
-    blocked = set((blacklist_doc or {}).get("repos") or {})
-    watched = set((watchlist_doc or {}).get("repos") or {})
+    blocked = {k.lower() for k in (blacklist_doc or {}).get("repos") or {}}
+    watched = {k.lower(): k for k in (watchlist_doc or {}).get("repos") or {}}
     muted = set(muted_links or ())
-    board_keys = {"%s/%s" % (r.get("owner"), r.get("name"))
+    board_keys = {(r["owner"] + "/" + r["name"]).lower()
                   for p in snap.get("periods", {}).values()
                   for r in (p.get("repos") or [])}
 
@@ -236,7 +270,7 @@ def select_discover(discover, snap, blacklist_doc, watchlist_doc, muted_links,
         if m.get("ok"):
             for it in (m.get("items") or []):
                 key = it.get("key") or ""
-                if key and (key in blocked or key in watched):
+                if key and (key.lower() in blocked or key.lower() in watched):
                     continue
                 if it.get("url") in muted:
                     continue
@@ -245,10 +279,10 @@ def select_discover(discover, snap, blacklist_doc, watchlist_doc, muted_links,
         m["_had_items"] = bool(raw_mods.get(mid, {}).get("items"))
         # 失败与原结果保持一致；不让渲染层再以“全部过滤”掩盖接口失败。
         fixed_visible[mid] = out
-        fixed_keys |= set(_keys_of(out))
+        fixed_keys.update(k.lower() for k in _keys_of(out))
     selected["modules"] = mods
 
-    recent_seen = recent_exposure_keys(exposure_history, today)
+    recent_seen = {k.lower() for k in recent_exposure_keys(exposure_history, today)}
     actual_by_module, control_by_module, treatment_by_module = {}, {}, {}
     reasons_control, reasons_treatment = {}, {}
     reasons_control_by, reasons_treatment_by = {}, {}
@@ -272,7 +306,7 @@ def select_discover(discover, snap, blacklist_doc, watchlist_doc, muted_links,
             raw_mod, blocked, watched, muted, board_keys, fixed_keys, already, recent_seen)
         meta_treatment[mid] = t_meta
         for it in t_items:
-            already.add(it.get("key"))
+            already.add(it["key"].lower())
         treatment_by_module[mid] = [copy.deepcopy(it) for it in t_items]
         reasons_treatment_by[mid] = t_reasons
         for k, v in t_reasons.items():
@@ -283,8 +317,9 @@ def select_discover(discover, snap, blacklist_doc, watchlist_doc, muted_links,
     chosen_sources = meta_treatment if enabled else meta_control
     for mid in TRIAL_MODULES:
         for it in chosen_sources.get(mid, {}).get("preselected", []):
-            key = it.get("key")
+            key = (it.get("key") or "").lower()
             if key in watched and key not in blocked:
+                key = watched[key]
                 label = MODULE_LABELS[mid]
                 if label not in actual_sources.setdefault(key, []):
                     actual_sources[key].append(label)
@@ -293,8 +328,9 @@ def select_discover(discover, snap, blacklist_doc, watchlist_doc, muted_links,
         if mid in TRIAL_MODULES:
             continue
         for it in (raw_mods.get(mid) or {}).get("items") or []:
-            key = it.get("key")
+            key = (it.get("key") or "").lower()
             if key in watched and key not in blocked and it.get("url") not in muted:
+                key = watched[key]
                 label = MODULE_LABELS[mid]
                 if label not in actual_sources.setdefault(key, []):
                     actual_sources[key].append(label)
@@ -373,8 +409,9 @@ def select_discover(discover, snap, blacklist_doc, watchlist_doc, muted_links,
     final_modules = {}
     for mid in ALL_MODULES:
         final_modules[mid] = _keys_of((mods.get(mid) or {}).get("items") or [])
+    valid = all((raw_mods.get(mid) or {}).get("ok") is True for mid in ALL_MODULES)
     selected["selection"] = {
-        "r2_enabled": bool(enabled), "r2_ok": True, "mode": "treatment" if enabled else "control",
+        "r2_enabled": bool(enabled), "r2_ok": valid, "mode": "treatment" if enabled else "control",
         "recent_days": DEMOTE_DAYS,
         "final_modules": final_modules,
         "control": control_metrics,
@@ -382,15 +419,22 @@ def select_discover(discover, snap, blacklist_doc, watchlist_doc, muted_links,
         # 两个组共用同一批候选和同一轮请求。
         "extra_requests": treatment_metrics["requests"] - control_metrics["requests"],
     }
-    return selected, {"enabled": bool(enabled), "available": True,
+    return selected, {"enabled": bool(enabled), "available": valid,
                       "selected": selected["selection"], "watch_sources": actual_sources}
 
 
 def record_publication(path, day, batch, mode_enabled, discover, now=None):
-    """首次成功写出当日日报后记录；同日重绘/重跑不覆盖第一次发布集合。"""
-    hist = load_exposure_history(path)
-    if any(p.get("date") == day for p in hist["publications"] if isinstance(p, dict)):
-        return False
+    """保留每天的首次发布。后续八个来源全部有效时更新当天的有效样本。"""
+    path = Path(path)
+    hist = _read_exposure(path)
+    first = not any(p["date"] == day for p in hist["publications"])
+    valid = (discover.get("selection") or {}).get("r2_ok") is True
+    if not first:
+        if not valid:
+            return False
+        path = path.with_name(LATEST_VALID_FILE)
+        hist = _read_exposure(path)
+        hist["publications"] = [p for p in hist["publications"] if p["date"] != day]
     modules, external = {}, {}
     for mid in ALL_MODULES:
         items = ((discover.get("modules") or {}).get(mid) or {}).get("items") or []
@@ -400,6 +444,7 @@ def record_publication(path, day, batch, mode_enabled, discover, now=None):
     selection = discover.get("selection") or {}
     record = {
         "date": day,
+        "valid": valid,
         "batch_id": batch,
         "published_at": now or datetime.now().astimezone().isoformat(timespec="seconds"),
         "mode": "treatment" if mode_enabled else "control",
@@ -415,14 +460,13 @@ def record_publication(path, day, batch, mode_enabled, discover, now=None):
     }
     hist["publications"].append(record)
     hist["publications"].sort(key=lambda p: p.get("date") or "")
-    state_store.atomic_write_json(Path(path), hist)
-    return True
+    state_store.atomic_write_json(path, hist)
+    return first
 
 
 def trial_summary(history, days=10):
     """本地看最近 N 个发布日：每组覆盖多少不同仓库、重复多少、请求是否增加。"""
-    pubs = [p for p in (history or {}).get("publications", []) if isinstance(p, dict)]
-    pubs = sorted(pubs, key=lambda p: p.get("date") or "")[-days:]
+    pubs = effective_publications(history, verified_only=True)[-days:]
     out = {"days": len(pubs), "from": pubs[0]["date"] if pubs else None,
            "to": pubs[-1]["date"] if pubs else None}
     for mode in ("control", "treatment"):

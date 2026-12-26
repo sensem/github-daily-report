@@ -150,6 +150,15 @@
   #dl-toast button{font:inherit;font-size:12px;margin-left:10px;padding:2px 11px;border-radius:14px;
     border:1px solid #9bd5c5;background:#e7f6f0;color:#0c5148;cursor:pointer;}
 
+  #gd-unsaved,#gd-muted{margin-top:12px;border-top:1px solid #e4ddce;padding-top:10px;font-size:13px;}
+  #gd-unsaved{color:#874700;}
+  #gd-unsaved-text{white-space:pre-wrap;overflow-wrap:anywhere;user-select:all;}
+  #gd-muted summary{cursor:pointer;color:var(--accent);font-weight:600;}
+  #gd-muted-info{margin:8px 0;}
+  #gd-muted-list{list-style:none;padding:0;margin:0;max-height:260px;overflow:auto;}
+  #gd-muted-list li{display:flex;align-items:center;gap:10px;justify-content:space-between;
+    padding:7px 0;border-top:1px solid #e4ddce;font-size:12px;overflow-wrap:anywhere;}
+  #gd-muted-list button{flex-shrink:0;}
   /* 拓展发现 */
   .disc-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:14px;}
   .disc{border:1px solid var(--line);border-radius:10px;padding:14px 16px;background:var(--card);}
@@ -177,6 +186,7 @@
   #dl-toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%) translateY(10px);background:#1c1a17;
     color:#f7f4ee;font-size:13px;padding:10px 16px;border-radius:22px;opacity:0;transition:.2s;pointer-events:none;
     max-width:80vw;z-index:99;box-shadow:0 6px 20px rgba(0,0,0,.18);}
+  #dl-toast.show button{pointer-events:auto;}
   #dl-toast.show{opacity:1;transform:translateX(-50%) translateY(0);}
 
   footer{margin-top:8px;padding-top:14px;border-top:1px solid var(--line);font-size:12.5px;color:var(--ink-2);display:flex;flex-wrap:wrap;gap:4px 18px;}
@@ -195,6 +205,7 @@
       <a href="#discover">拓展发现</a>
       <a href="#watch">关注动态</a>
       <span class="spacer"></span>
+      <a id="gd-interactive" target="_blank" rel="noopener noreferrer">打开本机交互页 ↗</a>
       <button class="export-btn" id="export-btn" type="button">导出长图</button>
     </div>
   </nav>
@@ -202,10 +213,11 @@
     <header class="masthead">
       <p class="kicker">Open Source Radar</p>
       <h1>GitHub 趋势日报</h1>
+      <p class="kicker">个人版含偏好和关注动态。对外分享请使用同日 .share.html 文件。</p>
       <div class="dateline">
         <span>{{REPORT_DATE}}</span>
         <span class="dot">·</span>
-        <span>共收录 {{TOTAL_REPOS}} 个热门仓库</span>
+        <span>{{TOTAL_SLOTS}} 个榜位，涉及 {{TOTAL_REPOS}} 个仓库</span>
         <span class="dot">·</span>
         <span>数据源：GitHub Trending 官方页</span>
       </div>
@@ -229,23 +241,36 @@
     {{SYNC_BLOCK}}
   </div>
 
-<script src="https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js"></script>
-<script>
+
+<script id="gd-image">
   document.getElementById('export-btn').addEventListener('click', async function () {
     var btn = this;
     var old = btn.textContent;
     btn.textContent = '生成中…';
     btn.disabled = true;
     try {
-      if (typeof html2canvas === 'undefined') throw new Error('lib');
-      var el = document.querySelector('.wrap');
-      var canvas = await html2canvas(el, {
-        scale: 2,
-        useCORS: true,
-        backgroundColor: '#f7f4ee',
-        logging: false,
-        windowWidth: el.scrollWidth
-      });
+      // 将当前 DOM 和本页样式绘到本地画布。个人页无需加载第三方脚本。
+      await document.fonts.ready;
+      var el=document.querySelector('.wrap');
+      var width=Math.ceil(el.getBoundingClientRect().width),height=el.scrollHeight+40;
+      var copy=el.cloneNode(true);
+      copy.querySelectorAll('script,button,.gd-status,.sync,.gd-conflict').forEach(n=>n.remove());
+      var style=document.createElement('style');
+      style.textContent=document.querySelector('style').textContent+
+        '\n.wrap{margin:0;width:100%;background:#f7f4ee;color:#1c1a17;font:16px/1.6 system-ui,sans-serif}';
+      copy.prepend(style);
+      var xml=new XMLSerializer().serializeToString(copy);
+      var svg='<svg xmlns="http://www.w3.org/2000/svg" width="'+width+'" height="'+height+'">'+
+        '<foreignObject width="100%" height="100%">'+xml+'</foreignObject></svg>';
+      var image=new Image();
+      image.src='data:image/svg+xml;charset=utf-8,'+encodeURIComponent(svg);
+      await image.decode();
+      var scale=Math.min(2,30000/height,Math.sqrt(40000000/(width*height)));
+      var canvas=document.createElement('canvas');
+      canvas.width=Math.ceil(width*scale);canvas.height=Math.ceil(height*scale);
+      var ctx=canvas.getContext('2d');
+      ctx.fillStyle='#f7f4ee';ctx.fillRect(0,0,canvas.width,canvas.height);
+      ctx.drawImage(image,0,0,canvas.width,canvas.height);
       var a = document.createElement('a');
       a.download = 'GitHub趋势日报_长图_' + new Date().toISOString().slice(0, 10) + '.png';
       a.href = canvas.toDataURL('image/png');
@@ -253,7 +278,7 @@
       a.click();
       a.remove();
     } catch (e) {
-      alert('导出失败，请检查网络后重试');
+      alert('导出失败，请尝试用 Chrome 或 Edge 打开日报后重试');
     } finally {
       btn.textContent = old;
       btn.disabled = false;
@@ -264,18 +289,80 @@
 (function(){
   'use strict';
   var GD=window.__GD_LISTS__||{};
-  var STATES=Object.assign({},GD.states||{});
+  var instance=GD.instance||'';
   var revision=Number(GD.revision||0);
-  var SA='http://127.0.0.1:'+Number(GD.server_port||8765);
-  var PENDING_KEY='github-daily-pending-v2:'+(GD.date||'no-date');
-  var FLASH_KEY='github-daily-flash-v2';
-  var statusMessage='';
-
-  function loadPending(){
-    try{var a=JSON.parse(localStorage.getItem(PENDING_KEY)||'[]');return Array.isArray(a)?a:[];}
-    catch(e){return[];}
+  var pageRevision=revision;
+  var SA='http://127.0.0.1:'+Number(GD.server_port);
+  var interactive=SA+'/report/'+instance;
+  var hosted=!!instance && location.origin===SA && location.pathname==='/report/'+instance;
+  var PENDING_KEY='github-daily-pending-v3:'+instance;
+  var OP_PREFIX=PENDING_KEY+':';
+  var FLASH_KEY='github-daily-flash-v3:'+instance;
+  var statusMessage=hosted&&GD.stale?'名单已变更，当前页仍显示旧版本。请点击“离线重绘”更新页面。':'';
+  var activeWrites=0, deferredFlash=null, writeWarnings=[];
+  var repoWrites=new Map(), confirmedChoices=new Map();
+  function repoKey(repo){return repo.toLowerCase();}
+  var STATES={};
+  // 只从当前页面的可见控件推导初始状态。未展示的名单不进入静态文件。
+  document.querySelectorAll('[data-repo][data-action]').forEach(function(el){
+    var action=el.dataset.action;
+    if(action==='unblock')STATES[repoKey(el.dataset.repo)]='block';
+    if(action==='block')STATES[repoKey(el.dataset.repo)]='watch';
+  });
+  var openLink=document.getElementById('gd-interactive');
+  if(openLink){
+    openLink.href=interactive;
+    if(hosted)openLink.hidden=true;
   }
-  function savePending(a){try{localStorage.setItem(PENDING_KEY,JSON.stringify(a));}catch(e){}}
+
+  // 无记录、存储不可用、记录损坏要分开处理。读取失败时不可覆盖原队列。
+  function validOp(o){
+    return !!o&&['watch','block','unwatch','unblock'].includes(o.action)&&
+      typeof o.repo==='string'&&/^[\w.-]+\/[\w.-]+$/.test(o.repo)&&
+      ['normal','watch','block'].includes(o.expected_from)&&
+      (o.expected_revision===undefined||(Number.isSafeInteger(o.expected_revision)&&o.expected_revision>=0))&&
+      (o.expected_history_id==null||/^[0-9a-f]{32}$/.test(o.expected_history_id))&&
+      (o.after_op==null||(typeof o.after_op==='string'&&/^[\w.-]{1,128}$/.test(o.after_op)))&&
+      typeof o.op_id==='string'&&/^[\w.-]{1,128}$/.test(o.op_id);
+  }
+  function loadPending(parts){
+    try{
+      var raw=localStorage.getItem(PENDING_KEY);
+      var legacy=raw===null?[]:JSON.parse(raw);
+      if(!Array.isArray(legacy)||!legacy.every(validOp))return null;
+      // 文件页分属不同渲染进程。锁释放时其他进程可能还没收到 storage 事件，
+      // 因此每个新编号独立存储，绝不以本标签看到的数组覆盖整个队列。
+      var added=[];
+      for(var key of Object.keys(localStorage)){
+        if(!key.startsWith(OP_PREFIX))continue;
+        var op=JSON.parse(localStorage.getItem(key));
+        if(!validOp(op)||key!==OP_PREFIX+op.op_id||!Number.isSafeInteger(op.order))return null;
+        added.push(op);
+      }
+      added.sort((a,b)=>a.order-b.order||a.op_id.localeCompare(b.op_id));
+      var ops=legacy.concat(added);
+      if(new Set(ops.map(o=>o.op_id)).size!==ops.length)return null;
+      if(parts)parts.legacy=legacy;
+      return ops;
+    }catch(e){return null;}
+  }
+  function savePending(key,entry){
+    try{
+      var value=JSON.stringify(entry);
+      localStorage.setItem(key,value);
+      return localStorage.getItem(key)===value;
+    }catch(e){return false;}
+  }
+  // 每次变更都在同一实例的跨标签锁内重新读取队列。存储被禁用或浏览器
+  // 缺少 Web Locks 时，保留可手工复制的操作，不回退到可能覆盖别人的写入。
+  async function editPending(edit){
+    try{
+      return await navigator.locks.request(PENDING_KEY,()=>{
+        var parts={}, current=loadPending(parts);
+        return !!current&&edit(current,parts.legacy);
+      });
+    }catch(e){return false;}
+  }
   function uuid(){
     if(window.crypto&&typeof window.crypto.randomUUID==='function')return window.crypto.randomUUID();
     return 'op-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,12);
@@ -283,20 +370,16 @@
   function targetOf(action){
     return {watch:'watch',block:'block',unwatch:'normal',unblock:'normal'}[action]||'normal';
   }
-  function effectiveStates(){
-    var out=Object.assign({},STATES);
-    loadPending().forEach(function(op){
-      if(op&&op.repo&&op.action!=='undo'&&op.action!=='mute')out[op.repo]=targetOf(op.action);
-    });
-    return out;
-  }
-  function desiredArrays(){
-    var eff=effectiveStates(),watch=[],block=[];
-    Object.keys(eff).sort().forEach(function(k){
-      if(eff[k]==='watch')watch.push(k);
-      if(eff[k]==='block')block.push(k);
-    });
-    return {watch:watch,block:block};
+  function newOperation(action,repo,pending){
+    var key=repoKey(repo), own=confirmedChoices.get(key), previous=null;
+    for(var i=(pending||[]).length-1;i>=0;i--){
+      if(repoKey(pending[i].repo)===key){previous=pending[i];break;}
+    }
+    // 只接续点击时已经看到的前项，不能用收到响应时的全局版本覆盖其他人的修改。
+    return {op_id:uuid(),action:action,repo:repo,after_op:previous?previous.op_id:null,
+      expected_from:previous?targetOf(previous.action):own?own.state:STATES[key]||'normal',
+      expected_revision:own?own.revision:pageRevision,
+      expected_history_id:own?own.history_id:GD.history_id,at:new Date().toISOString()};
   }
   function toast(msg,undoId){
     var t=document.getElementById('dl-toast');
@@ -305,232 +388,451 @@
     var span=document.createElement('span');span.textContent=msg;t.appendChild(span);
     if(undoId){
       var ub=document.createElement('button');ub.type='button';ub.textContent='撤销';
-      ub.addEventListener('click',function(ev){ev.stopPropagation();doUndo(undoId);});
+      ub.addEventListener('click',function(ev){ev.stopPropagation();runWrite(()=>doUndo(undoId));});
       t.appendChild(ub);
     }
     t.className='show';
     clearTimeout(toast._t);toast._t=setTimeout(function(){t.className='';},undoId?9000:4500);
   }
-  function copy(s){
-    function fallback(){
-      var ta=document.createElement('textarea');ta.value=s;ta.style.position='fixed';ta.style.opacity='0';
-      document.body.appendChild(ta);ta.select();try{document.execCommand('copy');}catch(e){}ta.remove();
-    }
-    if(navigator.clipboard&&navigator.clipboard.writeText){
-      navigator.clipboard.writeText(s).then(function(){},fallback);
-    }else{fallback();}
+  async function copy(s){
+    try{await navigator.clipboard.writeText(s);return true;}catch(e){}
+    var ta=document.createElement('textarea');
+    ta.value=s;ta.style.position='fixed';ta.style.opacity='0';
+    document.body.appendChild(ta);ta.select();
+    try{return document.execCommand('copy');}catch(e){return false;}finally{ta.remove();}
   }
-  function setFlash(obj){try{sessionStorage.setItem(FLASH_KEY,JSON.stringify(obj));}catch(e){}}
+  // 从申请令牌到写入、暂存和失败处理都属于本次操作。只在最后一项结束时刷新一次。
+  async function runWrite(work){
+    activeWrites++;
+    try{await work();}
+    finally{
+      activeWrites--;
+      if(!activeWrites){
+        var flash=deferredFlash, warning=writeWarnings.join(' ');
+        deferredFlash=null;writeWarnings=[];
+        if(flash){
+          if(warning){flash.warning=warning;flash.text+=' '+warning;}
+          reloadWithFlash(flash);
+        }else if(warning)renderStatus(warning);
+      }
+    }
+  }
+  function reloadWithFlash(obj){
+    if(activeWrites){deferredFlash=obj;return;}
+    // 另一项操作可能只存在于当前页，自动刷新会丢掉可复制的命令和重试编号。
+    if(unsaved.size){
+      statusMessage=(obj.text||'操作已处理。')+'还有未暂存的操作，页面未自动刷新。请先在页尾复制命令，再刷新核对名单。';
+      toast(statusMessage,obj.undo);renderStatus(statusMessage);return;
+    }
+    try{sessionStorage.setItem(FLASH_KEY,JSON.stringify(obj));}catch(e){}
+    location.reload();
+  }
   function readFlash(){try{var s=sessionStorage.getItem(FLASH_KEY);sessionStorage.removeItem(FLASH_KEY);return s?JSON.parse(s):null;}catch(e){return null;}}
 
-  function api(path,payload){
-    var ctl=typeof AbortController!=='undefined'?new AbortController():null;
-    var timer=setTimeout(function(){if(ctl)ctl.abort();},150000);
-    return fetch(SA+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload||{}),signal:ctl?ctl.signal:undefined})
-      .then(function(r){return r.json().catch(function(){return {};}).then(function(data){return {httpOk:r.ok,data:data};});})
-      .catch(function(err){return {network:true,error:String(err&&err.message||err)};})
-      .then(function(res){clearTimeout(timer);return res;});
+  async function api(path,payload){
+    if(!hosted)return {network:true};
+    var controller=new AbortController();
+    var timer=setTimeout(function(){controller.abort();},215000);
+    try{
+      var opts={cache:'no-store',redirect:'error',signal:controller.signal,
+                headers:{'X-GD-Instance':instance}};
+      var session=await fetch('/session',opts);
+      if(!session.ok)return {httpOk:false,data:{error:'当前服务与日报不匹配，请重新打开。'}};
+      var info=await session.json();
+      if(info.instance!==instance||!info.token)return {httpOk:false,data:{error:'实例校验失败'}};
+      if(!info.offline_rebuild)return {httpOk:false,data:{error:'请重启本机日报服务后再操作。'}};
+      opts.headers['X-GD-Token']=info.token;
+      if(payload!==undefined){
+        opts.method='POST';
+        opts.headers['Content-Type']='application/json';
+        opts.body=JSON.stringify(payload);
+      }
+      var response=await fetch(path,opts);
+      return {httpOk:response.ok,data:await response.json()};
+    }catch(e){return {network:true};}
+    finally{clearTimeout(timer);}
   }
 
   function renderStatus(message){
     var el=document.getElementById('gd-status'),txt=document.getElementById('gd-status-text');
     var pending=loadPending();
-    var flush=document.getElementById('gd-flush'),copyBtn=document.getElementById('gd-copy-pending'),discard=document.getElementById('gd-discard');
     if(!el||!txt)return;
-    var has=!!pending.length;
-    el.className='gd-status'+(has?' pending':'');
-    if(flush)flush.hidden=!has;if(copyBtn)copyBtn.hidden=!has;if(discard)discard.hidden=!has;
-    if(has){
-      var nw=0,nb=0;
-      pending.forEach(function(op){if(op.action==='watch'||op.action==='unwatch')nw++;if(op.action==='block'||op.action==='unblock')nb++;});
-      txt.textContent='有 '+pending.length+' 项操作仅暂存在本浏览器，尚未写入日报名单（关注类 '+nw+'、屏蔽类 '+nb+'）。服务恢复后点“确认写入”，或复制命令交给对话。';
+    var has=!!(pending&&pending.length);
+    el.className='gd-status'+(has||!pending||unsaved.size?' pending':'');
+    ['gd-flush','gd-copy-pending','gd-discard'].forEach(function(id){
+      var control=document.getElementById(id);
+      if(control)control.hidden=!has;
+    });
+    var info=document.getElementById('gd-sync-info');
+    if(info)info.textContent='名单版本 r'+revision+' · 关注 '+GD.watch_count+' 个 · 屏蔽 '+GD.block_count+
+      ' 个 · '+(pending?'暂存 '+pending.length+' 项':'暂存状态未知')+
+      (hosted?'':'。当前是离线文件，打开本机交互页可直接写入。');
+    var notice=message||'';
+    if(!pending){
+      txt.textContent=notice+'无法读取浏览器暂存记录，已停止修改队列。请检查浏览器存储设置。';
+    }else if(has){
+      txt.textContent=notice+'有 '+pending.length+' 项操作待确认。请确认写入或复制待同步命令。';
     }else{
-      txt.textContent=message||statusMessage||('名单基线 r'+revision+'；点击后的写入结果会显示在这里。');
+      txt.textContent=notice||statusMessage||('名单基线 r'+revision+'，点击后的写入结果会显示在这里。');
     }
-    refreshSync();
   }
-  function refreshSync(){
-    var info=document.getElementById('gd-sync-info');if(!info)return;
-    var eff=effectiveStates(),w=0,b=0;
-    Object.keys(eff).forEach(function(k){if(eff[k]==='watch')w++;else if(eff[k]==='block')b++;});
-    var pc=loadPending().length;
-    info.textContent='当前名单基线 r'+revision+'：关注 '+w+' 个 · 屏蔽 '+b+' 个'+(pc?' · 另有 '+pc+' 项待同步仅在本页':'');
+
+  // 这里只保留本页尚未存好的操作，重试沿用原编号，绝不当成已持久化的队列。
+  var unsaved=new Map();
+  function markUnsaved(op,failed){
+    var key=op.action+':'+repoKey(op.repo);
+    if(failed)unsaved.set(key,op);else unsaved.delete(key);
+    document.getElementById('gd-unsaved').hidden=!unsaved.size;
+    document.getElementById('gd-unsaved-text').textContent=Array.from(unsaved.values(),commandFor).join('\n');
   }
-  function queueOp(action,repo,expected,targetOp){
-    var pending=loadPending();
-    var op={op_id:uuid(),action:action,repo:repo||'',expected_from:expected||'normal',at:new Date().toISOString()};
-    if(targetOp)op.target_op=targetOp;
-    pending.push(op);savePending(pending);
-    return op;
+  async function enqueue(op,btn){
+    statusMessage='';
+    var saved=await editPending(pending=>{
+      if(pending.some(other=>other.op_id===op.op_id))return true;
+      op.order=Math.max(Date.now(),(pending.at(-1)?.order||0)+1);
+      return savePending(OP_PREFIX+op.op_id,op);
+    });
+    if(!saved){
+      if(btn)btn.disabled=false;
+      markUnsaved(op,true);
+      var msg='本次操作未暂存。'+(hosted?'服务写入未确认，请先核对名单。':'')+'可重试或在页尾复制命令。';
+      toast(msg);renderStatus(msg);return;
+    }
+    markUnsaved(op,false);
+    if(btn){btn.disabled=true;btn.title='待同步：'+btn.title;}
+    toast(hosted?'已暂存，服务写入未确认。请确认同步。':'已暂存在本浏览器，尚未写入日报名单。');
+    renderStatus();
   }
 
   function doUndo(target){
     statusMessage='正在撤销…';renderStatus();
     var opid=uuid();
-    api('/action',{op_id:opid,action:'undo',target_op:target,repo:''}).then(function(res){
-      if(res.network){toast('撤销请求没有送达本地服务，磁盘状态未改；请稍后重试。');renderStatus();return;}
+    return api('/action',{op_id:opid,action:'undo',target_op:target,repo:''}).then(function(res){
+      if(res.network){statusMessage='未能确认撤销结果，请刷新后核对。';toast(statusMessage);renderStatus(statusMessage);return;}
       var data=res.data||{};
       if(res.httpOk&&data.ok&&data.saved){
         if(data.applied){
           if(data.rebuild==='ok'){
-            STATES=data.state.states||STATES;revision=Number(data.revision||revision);
-            setFlash({text:data.message});location.reload();return;
+            reloadWithFlash({text:data.message});return;
           }
-          statusMessage=data.message||'';
-          toast(data.message+'；但页面重绘失败，磁盘已更新，当前页仍显示旧名单。');
+          statusMessage=data.message+'；磁盘已更新，请点击“离线重绘”更新页面。';
+          toast(statusMessage);
           renderStatus();return;
         }
-        STATES=data.state.states||STATES;revision=Number(data.revision||revision);
         statusMessage=data.message||'';
         toast(data.message||'没有可撤销的改动。');
         renderStatus();
-      }else{toast(data.message||data.error||'撤销失败。');renderStatus();}
+      }else{statusMessage=data.message||data.error||'撤销失败。';toast(statusMessage);renderStatus(statusMessage);}
     });
   }
 
+  function orderAction(action,repo,btn){
+    var key=repoKey(repo), previous=repoWrites.get(key);
+    btn.disabled=true;
+    // 不同仓库仍可并行。同仓前一项完成写入或暂存后，才能计算下一项的基线。
+    var work=Promise.resolve(previous).then(()=>doAction(action,repo,btn));
+    repoWrites.set(key,work);
+    return work.finally(function(){if(repoWrites.get(key)===work)repoWrites.delete(key);});
+  }
   function doAction(action,repo,btn){
-    if(action==='undo'){return;}
-    if(btn&&btn.disabled)return;
-    if(loadPending().length>0){
-      var eff=effectiveStates(),base=eff[repo]||'normal';
-      queueOp(action,repo,base,null);
-      if(btn)btn.disabled=true;
-      toast('已暂存在本浏览器，尚未写入日报名单；请先确认同步前面的操作。');
-      renderStatus();return;
-    }
-    var expected=effectiveStates()[repo]||'normal';
-    var op={op_id:uuid(),action:action,repo:repo,expected_from:expected,at:new Date().toISOString()};
-    if(btn)btn.disabled=true;
+    var pending=loadPending();
+    var op=unsaved.get(action+':'+repoKey(repo))||newOperation(action,repo,pending);
+    if(!validOp(op)){btn.disabled=false;toast('仓库操作格式无效，未写入。');return;}
+    if(!hosted||!pending||pending.length)return enqueue(op,btn);
     statusMessage='正在写入名单…';renderStatus();
-    api('/action',op).then(function(res){
+    return api('/action',op).then(function(res){
       if(res.network){
-        // 网络失败时服务可能已经落盘。保留同一个 op_id，恢复后用 /batch 安全重试。
-        queueOp(action,repo,expected,null);
-        if(btn)btn.title='待同步：'+btn.title;
-        toast('仅暂存在本浏览器，尚未确认写入日报名单；恢复后请点底部“确认写入”。');
-        renderStatus();return;
+        // 服务可能已经落盘，等待期间也可能有别的操作加入队列。
+        return enqueue(op,btn);
       }
       if(btn)btn.disabled=false;
       var data=res.data||{};
       if(res.httpOk&&data.ok&&data.saved){
+        markUnsaved(op,false);
         if(data.applied){
+          if(data.op_id===op.op_id&&Number.isSafeInteger(data.op_revision)){
+            confirmedChoices.set(repoKey(repo),{state:data.to_state,revision:data.op_revision,
+              history_id:data.op_history_id});
+          }
           if(data.rebuild==='ok'){
-            STATES=data.state.states||STATES;revision=Number(data.revision||revision);
-            setFlash({text:data.message,undo:data.undo_op_id||null});
-            location.reload();
+            reloadWithFlash({text:data.message,undo:data.undo_op_id||null});
           }else{
             // 磁盘已写但页面没有重绘：不要拿新 revision 冒充本页基线。
-            statusMessage=data.message+'；已写入磁盘，但页面重绘失败，请稍后刷新重试。';
+            statusMessage=data.message+'；已写入磁盘，但页面重绘未完成，请点击“离线重绘”。';
             toast(statusMessage,data.undo_op_id||null);
             renderStatus();
           }
         }else{
-          STATES=data.state.states||STATES;revision=Number(data.revision||revision);
           statusMessage=data.message||'该状态已经生效。';toast(statusMessage);renderStatus();
         }
       }else{
-        statusMessage='';toast(data.message||data.error||'写入失败，未改动名单。');renderStatus('上次操作未写入：'+(data.message||data.error||'失败'));
+        statusMessage=repo+' 未写入：'+(data.message||data.error||'请重试。');
+        writeWarnings.push(statusMessage);toast(statusMessage);renderStatus(statusMessage);
       }
     });
   }
 
   function commandFor(op){
     var action=op.action,repo=op.repo||'';
-    if(action==='watch')return 'python github-daily/scripts/run_daily.py --watch '+repo;
-    if(action==='block')return 'python github-daily/scripts/run_daily.py --block '+repo;
-    if(action==='unwatch')return 'python github-daily/scripts/run_daily.py --unwatch '+repo;
-    if(action==='unblock')return 'python github-daily/scripts/run_daily.py --unblock '+repo;
+    if(action==='watch')return 'python scripts/run_daily.py --watch '+repo;
+    if(action==='block')return 'python scripts/run_daily.py --block '+repo;
+    if(action==='unwatch')return 'python scripts/run_daily.py --unwatch '+repo;
+    if(action==='unblock')return 'python scripts/run_daily.py --unblock '+repo;
     return '';
   }
+  async function clearPending(ids,receipts){
+    var saved=await editPending((current,legacy)=>clearLocked(current,legacy,ids,receipts));
+    if(!saved){
+      statusMessage='浏览器暂存清理失败，请核对版本后重试。已确认的操作沿用原编号。';
+      toast(statusMessage);renderStatus(statusMessage);return false;
+    }
+    statusMessage='';renderStatus();return true;
+  }
+  function clearLocked(current,legacy,ids,receipts){
+    var done=new Set(ids), confirmed=new Map();
+    current.forEach(function(op){
+      if(!done.has(op.op_id)||!Array.isArray(receipts))return;
+      var ack=receipts.find(r=>r&&r.op_id===op.op_id);
+      if(ack&&Number.isSafeInteger(ack.confirmed_revision)&&ack.confirmed_revision>=0){
+        confirmed.set(op.op_id,{key:repoKey(op.repo),state:targetOf(op.action),
+          revision:ack.confirmed_revision,history_id:ack.confirmed_history_id});
+      }
+    });
+    if(current.some(op=>!done.has(op.op_id)&&done.has(op.after_op)&&!confirmed.has(op.after_op)))return false;
+    function advance(op){
+      var prior=confirmed.get(op.after_op);
+      if(!prior||repoKey(op.repo)!==prior.key||op.expected_from!==prior.state)return op;
+      return Object.assign({},op,{after_op:null,expected_revision:prior.revision,expected_history_id:prior.history_id});
+    }
+    // 先保存后项接续的版本，再删除已确认的前项。中途失败可按原编号幂等重试。
+    var added=current.slice(legacy.length);
+    for(var op of added){
+      if(done.has(op.op_id))continue;
+      var next=advance(op);
+      if(next!==op&&!savePending(OP_PREFIX+op.op_id,next))return false;
+    }
+    if(legacy.some(op=>done.has(op.op_id))&&
+       !savePending(PENDING_KEY,legacy.filter(op=>!done.has(op.op_id)).map(advance)))return false;
+    for(var op of added){
+      if(!done.has(op.op_id))continue;
+      var key=OP_PREFIX+op.op_id;
+      localStorage.removeItem(key);
+      if(localStorage.getItem(key)!==null)return false;
+    }
+    // 文件页确认后仍会继续使用，本页后续点击也应接续实际操作版本。
+    confirmed.forEach(choice=>confirmedChoices.set(choice.key,choice));
+    unsaved.forEach(function(op,key){unsaved.set(key,advance(op));});
+    return true;
+  }
   function flushPending(){
-    var pending=loadPending();if(!pending.length)return;
+    var pending=loadPending();
+    if(!pending||!pending.length){renderStatus();return;}
+    if(!hosted){
+      // 文件页不能获得令牌。只将用户选择的操作交给当前实例，由同源页再次确认。
+      var target=window.open(interactive+'#receive','_blank');
+      if(!target){toast('请允许打开本机交互页，或使用复制命令。');return;}
+      function cleanup(){clearTimeout(timer);window.removeEventListener('message',relay);}
+      async function relay(e){
+        if(e.origin!==SA||e.source!==target||!e.data||e.data.instance!==instance)return;
+        if(e.data.kind==='ready'){
+          target.postMessage({kind:'review',instance:instance,ops:pending.slice(0,200)},SA);
+        }else if(e.data.kind==='done'){
+          cleanup();
+          if(!Array.isArray(e.data.ids)||!await clearPending(e.data.ids,e.data.receipts))return;
+          toast('已处理 '+(e.data.ids||[]).length+' 项。最新结果请查看本机交互页。');
+        }
+      }
+      var timer=setTimeout(cleanup,240000);
+      window.addEventListener('message',relay);
+      return;
+    }
+    runWrite(()=>sendBatch(pending.slice(0,200)));
+  }
+
+  async function sendBatch(pending,opener){
     var fb=document.getElementById('gd-flush');
     if(fb)fb.disabled=true;
     statusMessage='正在把暂存操作写入日报名单…';renderStatus();
-    api('/batch',{ops:pending}).then(function(res){
-      if(fb)fb.disabled=false;
-      if(res.network){toast('本地服务仍未连上，暂存操作还在本浏览器，尚未写入。');renderStatus();return;}
-      var data=res.data||{};
-      if(!res.httpOk||!data.ok){toast(data.message||data.error||'同步失败，暂存操作未清除。');renderStatus();return;}
-      var results=data.results||[],okmap={},fails=[],applied=0;
-      results.forEach(function(r){
-        if(r&&r.ok){okmap[r.op_id]=r;if(r.applied)applied++;}
-        else{fails.push(r||{message:'未写入'});}
-      });
-      // 状态已变化的旧操作不覆盖磁盘选择，也不留在队列里反复重试。
-      var failedIds={};fails.forEach(function(r){if(r.op_id)failedIds[r.op_id]=true;});
-      savePending(pending.filter(function(op){return !okmap[op.op_id]&&!failedIds[op.op_id];}));
-      var failMsg=fails.length?('有 '+fails.length+' 项因名单已变化而未写入，原磁盘选择保留：'+fails.map(function(r){return r.message||r.error||'冲突';}).join('；')+'。请刷新后重新选择。'):'';
-      if(data.rebuild==='failed'){
-        statusMessage=(applied?'操作已写入磁盘，但页面重绘失败；请稍后刷新。':(failMsg||'页面重绘失败。'));
-        toast(statusMessage);renderStatus();return;
+    var res=await api('/batch',{ops:pending});
+    if(fb)fb.disabled=false;
+    var data=res.data||{};
+    if(res.network||!res.httpOk||!data.ok){
+      statusMessage=data.message||data.error||'写入未确认，暂存操作保留。';
+      toast(statusMessage);renderStatus();return;
+    }
+    var ok=[],fails=[],receipts=[];
+    (data.results||[]).forEach(function(r){
+      if(r.ok){
+        ok.push(r.op_id);
+        receipts.push({op_id:r.op_id,confirmed_revision:r.confirmed_revision,
+          confirmed_history_id:r.confirmed_history_id});
       }
-      setFlash({text:failMsg||data.message||'暂存操作已处理，页面已更新。'});
-      location.reload();
+      else fails.push(r.message||'状态冲突');
     });
+    if(opener){
+      // 只回传本批编号和各自确认的版本，不向文件页发送名单或凭证。
+      opener.postMessage({kind:'done',instance:instance,ids:ok,receipts:receipts},'*');
+    }else if(!await clearPending(ok,receipts))return;
+    var msg=fails.length?'部分选择未写入，已保留供复核：'+fails.join('；'):data.message;
+    if(data.rebuild==='failed'||data.rebuild==='timeout'){
+      statusMessage='已处理名单，但重绘未完成，请点击“离线重绘”。';
+      toast(statusMessage);renderStatus();return;
+    }
+    reloadWithFlash({text:msg||'操作已处理。'});
   }
 
-  function buildSyncPackage(){
-    var eff=effectiveStates(),watch=[],block=[];
-    Object.keys(eff).sort().forEach(function(k){if(eff[k]==='watch')watch.push(k);if(eff[k]==='block')block.push(k);});
-    return {
-      format:'github-daily-sync',version:2,source_date:GD.date||'',generated_at:new Date().toISOString(),
-      base_revision:revision,
-      base:{watch:(GD.watch||[]).slice(),block:(GD.blacklist||[]).slice()},
-      desired:{watch:watch,block:block}
-    };
+  if(hosted&&location.hash==='#receive'&&window.opener){
+    var sender=window.opener;
+    history.replaceState(null,'',location.pathname);
+    function review(e){
+      if(e.source!==sender||e.origin!=='null'||!e.data||e.data.instance!==instance||e.data.kind!=='review')return;
+      window.removeEventListener('message',review);
+      var ops=e.data.ops;
+      if(!Array.isArray(ops)||!ops.length||ops.length>200)return;
+      var names={watch:'关注',block:'屏蔽',unwatch:'取消关注',unblock:'解除屏蔽'};
+      if(!ops.every(validOp)){toast('暂存操作格式无效，未写入。');return;}
+      var lines=ops.map(function(o){return names[o.action]+' '+o.repo;});
+      if(window.confirm('确认把文件页的 '+ops.length+' 项选择写入此副本？\n'+lines.join('\n'))){
+        runWrite(()=>sendBatch(ops,sender));
+      }
+    }
+    window.addEventListener('message',review);
+    sender.postMessage({kind:'ready',instance:instance},'*');
   }
 
-  // ---- 纯外链条目只按 URL 隐藏，不进入仓库状态机 ----
-  function loadM(){try{return JSON.parse(localStorage.getItem('gd_muted')||'[]');}catch(e){return[];}}
-  function saveM(a){try{localStorage.setItem('gd_muted',JSON.stringify(a));}catch(e){}}
-  loadM().forEach(function(url){
-    Array.prototype.forEach.call(document.querySelectorAll('#discover li.card'),function(card){
-      var a=card.querySelector('a.repo');if(a&&a.getAttribute('href')===url&&card.parentNode)card.parentNode.removeChild(card);
+  // 隐藏清单由本机服务维护。旧页面的 gd_muted 缓存不再参与过滤。
+  var mutedPanel=document.getElementById('gd-muted');
+  var mutedInfo=document.getElementById('gd-muted-info');
+  var mutedList=document.getElementById('gd-muted-list');
+  var readIndex=0;
+  async function showMuted(){
+    var index=++readIndex;
+    mutedList.replaceChildren();
+    mutedInfo.textContent='正在读取隐藏清单…';
+    var reply=await api('/muted-links');
+    if(index!==readIndex||!mutedPanel.open)return;
+    if(!reply.httpOk||!reply.data||!reply.data.ok||!Array.isArray(reply.data.links)){
+      mutedInfo.textContent='无法读取隐藏清单，请确认本机服务已更新并重试。';return;
+    }
+    var links=reply.data.links;
+    mutedInfo.textContent=links.length?'共 '+links.length+' 条。取消隐藏后，仍在本批候选中的链接会重新显示。':'没有已隐藏的外链。';
+    links.slice().reverse().forEach(function(url){
+      var row=document.createElement('li'),label=document.createElement('span');
+      label.textContent=url;
+      var btn=document.createElement('button');
+      btn.className='gd-mini';btn.type='button';btn.textContent='取消隐藏';
+      btn.addEventListener('click',function(){runWrite(()=>changeMute(url,btn,false));});
+      row.append(label,btn);mutedList.appendChild(row);
     });
-  });
+  }
+  if(hosted){
+    mutedPanel.hidden=false;
+    mutedPanel.addEventListener('toggle',function(){
+      if(mutedPanel.open)showMuted();
+      else{readIndex++;mutedList.replaceChildren();mutedInfo.textContent='';}
+    });
+  }
+  async function changeMute(url,btn,hide){
+    if(!hosted){
+      // 文件页只调整当前显示，不留下跨日或跨设备的隐藏状态。
+      btn.closest('li.card').remove();
+      toast('仅在当前页面隐藏，刷新可恢复。要长期隐藏，请打开本机交互页。');return;
+    }
+    btn.disabled=true;
+    var reply=await api(hide?'/add':'/unmute',hide?{type:'mute',url:url}:{url:url});
+    btn.disabled=false;
+    if(!reply.httpOk||!reply.data||!reply.data.ok){
+      toast('外链操作未确认，请刷新核对或重试。');return;
+    }
+    if(reply.data.rebuild!=='ok'){
+      statusMessage='已写入隐藏清单，但页面重绘未完成，请点击“离线重绘”。';
+      toast(statusMessage);renderStatus();return;
+    }
+    if(!hide){
+      reloadWithFlash({text:'已取消隐藏。仍在本期候选中的链接会重新显示。'});return;
+    }
+    document.querySelectorAll('#discover button[data-url]').forEach(function(b){
+      if(b.dataset.url===url)b.closest('li.card').remove();
+    });
+    if(mutedPanel.open)showMuted();
+    toast('已隐藏，可在页尾管理已隐藏的外链。');
+  }
 
   document.addEventListener('click',function(e){
     var b=e.target.closest?e.target.closest('button.blk,button.wt,button.row-act'):null;if(!b||b.disabled)return;
     e.preventDefault();
     var url=b.getAttribute('data-url');
-    if(url){
-      var card=b.closest('li.card');if(!card)return;if(card.parentNode)card.parentNode.removeChild(card);
-      var m=loadM();if(m.indexOf(url)<0){m.push(url);saveM(m);}
-      api('/add',{type:'mute',url:url}).then(function(res){
-        if(res.network||!res.data||!res.data.ok){toast('仅在本页隐藏；本地服务未确认写入，下次刷新可能再出现。');}
-        else if(res.data.rebuild==='failed'){toast('已隐藏并写入磁盘，但页面重绘失败；稍后刷新。');}
-        else{toast('已隐藏这条，明天抓取时也会跳过。');}
-      });
-      return;
-    }
+    if(url){runWrite(()=>changeMute(url,b,true));return;}
     var repo=b.getAttribute('data-repo');if(!repo)return;
     var action=b.getAttribute('data-action')||(b.classList.contains('wt')?'watch':b.classList.contains('blk')?'block':'');
     if(!action)return;
-    doAction(action,repo,b);
+    runWrite(()=>orderAction(action,repo,b));
   });
 
+  var rebuildBtn=document.getElementById('gd-rebuild');
+  if(hosted&&rebuildBtn){
+    rebuildBtn.hidden=false;
+    rebuildBtn.addEventListener('click',function(){
+      runWrite(async function(){
+        rebuildBtn.disabled=true;
+        statusMessage='正在用本地缓存重绘，不重新提交名单…';renderStatus(statusMessage);
+        var reply=await api('/rebuild',{});
+        rebuildBtn.disabled=false;
+        if(reply.httpOk&&reply.data&&reply.data.rebuild==='ok'){
+          reloadWithFlash({text:'已用本地缓存重绘。'});return;
+        }
+        statusMessage=(reply.data||{}).error||'重绘未完成。请检查本机服务和缓存，修复后再点击“离线重绘”。';
+        toast(statusMessage);renderStatus(statusMessage);
+      });
+    });
+  }
   var flushBtn=document.getElementById('gd-flush');
   if(flushBtn)flushBtn.addEventListener('click',flushPending);
+  async function copyCommands(commands){
+    if(!commands)return;
+    var copied=await copy(commands);
+    toast(copied?'已复制命令，执行前请核对本机名单。':'复制失败，请手动复制命令。');
+  }
+  document.getElementById('gd-copy-unsaved').addEventListener('click',function(){
+    copyCommands(document.getElementById('gd-unsaved-text').textContent);
+  });
   var cp=document.getElementById('gd-copy-pending');
   if(cp)cp.addEventListener('click',function(){
-    var cmds=loadPending().map(commandFor).filter(Boolean);
-    copy(cmds.join('\n'));toast('已复制待同步命令；这些操作仍只在本浏览器，尚未写入。');
+    var pending=loadPending();
+    if(!pending){renderStatus();return;}
+    copyCommands(pending.map(commandFor).filter(Boolean).join('\n'));
   });
   var discard=document.getElementById('gd-discard');
-  if(discard)discard.addEventListener('click',function(){
-    if(!loadPending().length)return;
-    if(window.confirm&&!window.confirm('丢弃只在本浏览器暂存的名单操作？它们尚未写入，丢弃后无法恢复。'))return;
-    savePending([]);toast('已丢弃本页暂存操作，日报名单未改动。');location.reload();
+  if(discard)discard.addEventListener('click',async function(){
+    var pending=loadPending();
+    if(!pending||!pending.length){renderStatus();return;}
+    if(!window.confirm('丢弃本页暂存的操作？已写入的名单不会被撤销。'))return;
+    if(!await clearPending(pending.map(op=>op.op_id)))return;
+    reloadWithFlash({text:'已丢弃本页暂存操作，日报名单未改动。'});
   });
   var sb=document.getElementById('gd-sync-btn');
-  if(sb){sb.addEventListener('click',function(){
-    copy(JSON.stringify(buildSyncPackage(),null,2));
-    toast('已复制带基线的 v2 同步包；请在另一设备先 --sync-preview，再 --sync-apply。');
-  });}
+  if(sb){
+    if(!hosted)sb.textContent='打开本机交互页复制名单';
+    sb.addEventListener('click',async function(){
+      if(!hosted){window.open(interactive+'#gd-sync','_blank','noopener');return;}
+      var pending=loadPending();
+      if(!pending){renderStatus();return;}
+      if(pending.length){toast('有待确认的操作，请先写入或丢弃，再复制完整名单。');return;}
+      var reply=await api('/sync-export');
+      if(!reply.httpOk||!reply.data||reply.data.format!=='github-daily-sync'){
+        toast((reply.data||{}).error||'无法读取本机名单，未复制。');return;
+      }
+      var copied=await copy(JSON.stringify(reply.data,null,2));
+      document.getElementById('gd-sync-info').textContent=copied?
+        '已复制完整名单。请在另一设备先 --sync-preview，再 --sync-apply。':'复制失败，请使用 --sync-export 导出。';
+    });
+  }
+  window.addEventListener('storage',function(e){
+    if(!e.key||e.key===PENDING_KEY||e.key.startsWith(OP_PREFIX))renderStatus();
+  });
 
   var flash=readFlash();if(flash&&flash.text)toast(flash.text,flash.undo||null);
-  renderStatus();
+  renderStatus(flash&&flash.warning);
 })();
 </script>
 </body>

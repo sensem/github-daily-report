@@ -650,8 +650,8 @@ def test_main_integration_r23():
                     "body": "# Installation\n- npm install acme-alpha\n# Changes\n- Added batch import for local trace files\n- Fixed storage cleanup",
                     "html_url": "https://github.com/acme/alpha/releases/tag/v2.0.0"}
         if path.endswith("/commits"):
-            return [{"commit": {"message": "feat: add batch import\n\ndetails"}},
-                    {"commit": {"message": "fix: cleanup"}}]
+            return [{"sha": "a1", "commit": {"message": "feat: add batch import\n\ndetails"}},
+                    {"sha": "a2", "commit": {"message": "fix: cleanup"}}]
         return {}
 
     rc2, out2, err2 = run_main(rd3, p3, [s2], ["--outdir", str(tmp3 / "out"), "--no-server"],
@@ -745,8 +745,14 @@ def test_server_and_browser_assets():
                 time.sleep(0.2)
         else:
             raise RuntimeError("本地服务未启动")
+        def headers():
+            auth = {"Origin": base, "X-GD-Instance": rd.INSTANCE}
+            session = requests.get(base + "/session", headers=auth, timeout=5)
+            session.raise_for_status()
+            return {**auth, "X-GD-Token": session.json()["token"]}
+
         def post(path, obj, timeout=60):
-            return requests.post(base + path, json=obj, timeout=timeout)
+            return requests.post(base + path, json=obj, headers=headers(), timeout=timeout)
         r = post("/action", {"action": "watch", "repo": "acme/alpha", "op_id": "a1",
                              "expected_from": "normal"})
         j = r.json()
@@ -769,12 +775,12 @@ def test_server_and_browser_assets():
               and h.count('<div class="watch-title">') == 1)
         # 并发点两个仓库：每次落盘、重绘合并后最终页面包含两项
         def one(payload):
-            return requests.post(base + "/action", json=payload, timeout=90).json()
+            return post("/action", payload, timeout=90).json()
         with ThreadPoolExecutor(max_workers=2) as ex:
             futs = [ex.submit(one, {"action": "watch", "repo": "acme/beta", "op_id": "p1", "expected_from": "normal"}),
                     ex.submit(one, {"action": "block", "repo": "other/delta", "op_id": "p2", "expected_from": "normal"})]
             res = [f.result(timeout=90) for f in futs]
-        st = requests.get(base + "/state", timeout=5).json()
+        st = requests.get(base + "/state", headers=headers(), timeout=5).json()
         h = (proj / "data" / "latest.html").read_text(encoding="utf-8")
         check("R1 连点两仓：都落盘、最终重绘包含两者",
               all(x.get("applied") and x.get("rebuild") == "ok" for x in res)
@@ -786,7 +792,7 @@ def test_server_and_browser_assets():
         r = post("/batch", {"ops": [
             {"action": "watch", "repo": "acme/gamma", "op_id": "b1", "expected_from": "normal"},
             {"action": "block", "repo": "acme/alpha", "op_id": "b2", "expected_from": "normal"}]})
-        j = r.json(); st2 = requests.get(base + "/state", timeout=5).json()
+        j = r.json(); st2 = requests.get(base + "/state", headers=headers(), timeout=5).json()
         check("R1 整批补同步逐项反馈，冲突不覆盖本机较新选择",
               j["ok"] and j["applied_count"] == 1 and len(j["results"]) == 2
               and j["results"][0]["applied"] and not j["results"][1]["ok"]
@@ -800,7 +806,7 @@ def test_server_and_browser_assets():
         try:
             r = post("/action", {"action": "block", "repo": "acme/gamma", "op_id": "f1",
                                  "expected_from": "watch"}, timeout=40)
-            jf = r.json(); stf = requests.get(base + "/state", timeout=5).json()
+            jf = r.json(); stf = requests.get(base + "/state", headers=headers(), timeout=5).json()
             check("R1 写入成功但重绘失败分别报告，磁盘状态已保存",
                   r.status_code == 200 and jf.get("saved") and jf.get("applied")
                   and jf.get("rebuild") == "failed" and "acme/gamma" in jf["state"]["blacklist"]
@@ -812,11 +818,11 @@ def test_server_and_browser_assets():
         check("R1 重绘恢复后可撤销并把页面补回最新状态",
               ju.get("applied") and ju.get("rebuild") == "ok" and "acme/gamma" in ju["state"]["watch"])
         # 预览旧同步包：只读
-        before = requests.get(base + "/state", timeout=5).json()
+        before = requests.get(base + "/state", headers=headers(), timeout=5).json()
         r = post("/sync-preview", {"format": "github-daily-sync", "version": 2, "base_revision": 0,
                                     "base": {"watch": [], "block": []},
                                     "desired": {"watch": ["new/one"], "block": ["acme/alpha"]}})
-        after = requests.get(base + "/state", timeout=5).json()
+        after = requests.get(base + "/state", headers=headers(), timeout=5).json()
         check("R1 HTTP 同步预览只读并列出冲突/安全项",
               r.status_code == 200 and r.json()["safe"] == [{"repo": "new/one", "from": "normal", "to": "watch"}]
               and any(c["repo"] == "acme/alpha" for c in r.json()["conflicts"])
@@ -839,9 +845,9 @@ def test_server_and_browser_assets():
         p = subprocess.run([node, "--check", str(jp)], capture_output=True, text=True)
         check("R1 页面脚本通过 Node 语法检查", p.returncode == 0, p.stderr[-300:])
     check("R1 页面使用配置端口、携带基线并区分待同步状态",
-          "server_port" in js and "github-daily-pending-v2" in js
+          "server_port" in js and "github-daily-pending-v3" in js
           and "尚未写入日报名单" in js and "action:'undo'" in js
-          and "gd-sync-btn" in js and "旧同步包" not in js or "base_revision" in js)
+          and "gd-sync-btn" in js and "X-GD-Instance" in js and "X-GD-Token" in js)
     return [tmp]
 
 
@@ -876,7 +882,7 @@ def test_existing_selftests():
     write_json(proj / "data" / "discover.json", disc)
     rc2, out2, err2 = run_main(rd, proj, [s_new], ["--outdir", str(tmp / "out"), "--no-server"])
     check("合成两日交付主流程成功", rc2 == 0, err2[-500:])
-    p = subprocess.run([sys.executable, str(REAL / "tests" / "selftest_output.py")],
+    p = subprocess.run([sys.executable, str(REAL / "tests" / "selftest_output.py"), "--project", str(proj)],
                        cwd=str(tmp), capture_output=True, text=True, encoding="utf-8", env=env)
     check("原有交付自检 selftest_output.py 在合成副本通过", p.returncode == 0,
           (p.stdout[-1600:] + "\n" + p.stderr[-500:]))

@@ -2,6 +2,5 @@
 # 抓取与报告渲染
 requests>=2.31.0
 
-# HTML 解析；本机装不上时的降级方案是 github-daily/vendor/bs4（极简实现，
-# 只覆盖本项目用到的 5 个选择器），run_daily.py 会自动把它加进 PYTHONPATH。
+# 报告渲染与交付校验。三榜抓取子进程使用项目内置的 vendor/bs4。
 beautifulsoup4>=4.12.0

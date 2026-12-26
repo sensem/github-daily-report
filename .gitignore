@@ -5,7 +5,15 @@
 .env.*
 
 # 运行时数据（抓取快照、个人名单、备注、曝光/核实状态、日志、报表）
-github-daily/data/
+data/
+.github-daily-owner
+.github-daily-output.lock
+github-daily/preview/
+*.json
+*.csv
+????-??-??.html
+????-??-??.share.html
+latest.html
 
 # Python / 编辑器 / 运行临时文件
 __pycache__/

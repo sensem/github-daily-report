@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""交付前自检：日报完整性 + 差异注入 + 链接正确性 + 定时任务配置。"""
+"""交付前自检：日报完整性、差异注入、链接与个人版和分享版隔离。"""
 import argparse
 import csv
 import html
@@ -9,7 +9,8 @@ import re
 import sys
 
 parser = argparse.ArgumentParser(description="检查已生成的日报")
-parser.add_argument("--project", type=pathlib.Path, default=pathlib.Path(__file__).resolve().parents[1])
+parser.add_argument("--project", type=pathlib.Path, default=pathlib.Path(__file__).resolve().parents[1],
+                    help="代码根目录。独立数据目录由 GITHUB_DAILY_HOME 指定")
 base = parser.parse_args().project.resolve()
 sys.path.insert(0, str(base / "vendor"))
 sys.path.insert(0, str(base / "scripts"))
@@ -17,14 +18,14 @@ from bs4 import BeautifulSoup  # noqa: E402
 import run_daily as rd  # noqa: E402
 
 try:
-    snapshot, blacklist, watchlist = rd.list_state.inspect_lists(base / "data")
-    ann = rd.list_state.read_document(base / "data" / "annotations.json", {"repos": {}})
-    notes_doc = rd.list_state.read_document(base / "data" / "community_notes.json", None)
+    snapshot, blacklist, watchlist = rd.list_state.inspect_lists(rd.DATA)
+    ann = rd.list_state.read_document(rd.DATA / "annotations.json", {"repos": {}})
+    notes_doc = rd.list_state.read_document(rd.DATA / "community_notes.json", None)
 except (OSError, rd.list_state.StateError) as exc:
     print("FAIL  名单或注解无法读取：%s" % exc)
     raise SystemExit(1)
 
-h = (base / "data" / "latest.html").read_text(encoding="utf-8")
+h = (rd.DATA / "latest.html").read_text(encoding="utf-8")
 
 def _section(text, period):
     marker = '<section class="sec" id="%s">' % period
@@ -45,7 +46,7 @@ checks.append(("差异区块在正文之前", h.find("<main>") < h.find('id="dif
 checks.append(("无「待补注解」占位", "还没写人话介绍" not in h))
 checks.append(("无「待补标签」", "待补标签" not in h))
 links = re.findall(r'<a class="repo" href="([^"]+)"', board_html)
-raw_peek = json.loads((base / "data" / "last_raw.json").read_text(encoding="utf-8"))
+raw_peek = json.loads((rd.DATA / "last_raw.json").read_text(encoding="utf-8"))
 blocked_keys = {k.lower() for k in blacklist["repos"]}
 watch_list = set(watchlist["repos"])
 hidden_keys = blocked_keys | {k.lower() for k in watch_list}
@@ -89,20 +90,20 @@ long_ones = [t for t in texts if len(t) > 80]
 checks.append(("intro 均为一句话（<=80 字）", not long_ones))
 
 # 历史统计：CSV + 卡片上的「上榜 日/周/月」小字 + 新进榜/重回榜标记
-state_file = base / "data" / "diff" / "latest.json"
+state_file = rd.DATA / "diff" / "latest.json"
 state = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else {"diff": {}}
 
 # 从原始批次独立复算，不依赖生成器的按天归并或首次判定。
 cur_date = raw_peek["fetched_at"][:10]
 current_at = rd.watch_tracking.parse_time(raw_peek["fetched_at"])
-status_path = base / "data" / "run_status.json"
+status_path = rd.DATA / "run_status.json"
 status = json.loads(status_path.read_text(encoding="utf-8")) if status_path.exists() else {}
 excluded = set(status.get("excluded_batches", []))
 periods = ("daily", "weekly", "monthly")
 appearances = {}
 prior_keys = set()
-archives = list((base / "data" / "snapshots").glob("*.json"))
-for path in archives + [base / "data" / "last_raw.json"]:
+archives = list((rd.DATA / "snapshots").glob("*.json"))
+for path in archives + [rd.DATA / "last_raw.json"]:
     batch = json.loads(path.read_text(encoding="utf-8-sig"))
     if rd.validate_snapshot(batch) or batch["fetched_at"] in excluded:
         continue
@@ -136,7 +137,7 @@ for v in visible_diff.values():
             back_entries += 1
         else:
             first_entries += 1
-csv_path = base / "data" / "stats.csv"
+csv_path = rd.DATA / "stats.csv"
 checks.append(("统计表存在且行数 = %d" % len(stats), csv_path.exists()))
 csv_rows = []
 header = None
@@ -229,8 +230,8 @@ checks.append(("周榜/月榜仍保持 GitHub 的周月口径",
                all('class="card"' not in _section(h, period) or label in _section(h, period)
                    for period, label in (("weekly", "本周 +"), ("monthly", "本月 +")))))
 
-disc_path = base / "data" / "discover.json"
-ctx_path = base / "data" / "render_context.json"
+disc_path = rd.DATA / "discover.json"
+ctx_path = rd.DATA / "render_context.json"
 if ctx_path.exists():
     # R2 之后 discover.json 是原始候选池；真正选定并展示的条目在 render_context 里。
     disc = (json.loads(ctx_path.read_text(encoding="utf-8")).get("discover") or {})
@@ -246,7 +247,7 @@ sources.update(k.lower() for k in (disc or {}).get("watch_sources") or {})
 sources.update(it["key"].lower() for mod in ((disc or {}).get("modules") or {}).values()
                for it in mod.get("items") or [] if it.get("key"))
 expected_watch = {key for key in watched if key.lower() in sources}
-wfacts_path = base / "data" / "watch_facts.json"
+wfacts_path = rd.DATA / "watch_facts.json"
 wfacts = (json.loads(wfacts_path.read_text(encoding="utf-8")).get("repos") or {}
           if wfacts_path.exists() else {})
 wsec = _section(h, "watch")
@@ -301,7 +302,7 @@ checks.append(("按钮服务脚本存在", (base / "scripts" / "local_server.py"
 sys.path.insert(0, str(base.resolve() / "render"))
 from build_report import share_report  # noqa: E402
 
-share_path = base / "data" / "share" / (raw_peek["fetched_at"][:10] + ".html")
+share_path = rd.DATA / "share" / (raw_peek["fetched_at"][:10] + ".html")
 share = share_path.read_text(encoding="utf-8") if share_path.is_file() else ""
 allowed = ("owner", "name", "lang", "total_stars", "description")
 public = {"fetched_at": raw_peek["fetched_at"], "periods": {}}

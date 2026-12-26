@@ -13,6 +13,32 @@ from state_store import atomic_write_json, confirmed_missing, file_lock
 API_VERSION = 3
 
 
+def _code_tree(root):
+    # 完整仓库内还要保护项目的同级文档与上游参考目录。
+    return root.parent if (root.parent / ".git").exists() else root
+
+
+def runtime_home(root):
+    """未配置时沿用单目录布局。显式指定独立数据时禁止回退到空名单。"""
+    raw = os.environ.get("GITHUB_DAILY_HOME")
+    if raw is None:
+        return root
+    home = Path(raw)
+    if not home.is_absolute():
+        raise SystemExit("GITHUB_DAILY_HOME 须为含 data/ 的独立目录的绝对路径")
+    home = home.resolve()
+    data = home / "data"
+    if home.is_relative_to(_code_tree(root)) or not data.is_dir() or data.resolve() != data:
+        raise SystemExit("GITHUB_DAILY_HOME 须在代码库之外，并包含真实的 data/ 目录，已停止写入")
+    return home
+
+
+def check_destination(root, home, path):
+    """双库模式下，即使错误指定了导出位置也不向程序仓库写个人文件。"""
+    if home != root and Path(path).expanduser().resolve().is_relative_to(_code_tree(root)):
+        raise ValueError("双库模式的输出位置必须在程序仓库之外")
+
+
 def identity(root):
     # 仅用于区分本机工作目录，不作为访问凭证。
     path = os.path.normcase(str(Path(root).resolve()))

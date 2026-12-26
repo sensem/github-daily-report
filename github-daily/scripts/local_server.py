@@ -21,7 +21,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-DATA = ROOT / "data"
 RUN_DAILY = ROOT / "scripts" / "run_daily.py"
 sys.path.insert(0, str(ROOT / "scripts"))
 import state_store as lists  # noqa: E402
@@ -29,7 +28,9 @@ import state_store as lists  # noqa: E402
 import publication
 
 API_VERSION = publication.API_VERSION
-INSTANCE = publication.identity(ROOT)
+HOME = publication.runtime_home(ROOT)
+DATA = HOME / "data"
+INSTANCE = publication.identity(HOME)
 FILES = {"block": "blacklist.json", "watch": "watchlist.json"}
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 URL_RE = re.compile(r"^https?://[^\s<>\"]{6,500}$")
@@ -301,7 +302,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._denied()
         if path == "/ping":
             return self._json(200, {"ok": True, "api": API_VERSION, "instance": INSTANCE,
-                                    "offline_rebuild": True})
+                                    "offline_rebuild": True, "split_home": HOME != ROOT})
         if path == "/report/" + INSTANCE:
             return self._report()
         if path == "/session":
@@ -493,10 +494,14 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     ap = argparse.ArgumentParser(description="日报本地按钮服务")
-    ap.add_argument("--port", type=int, default=publication.port_for(ROOT))
-    ap.add_argument("--outdir", default=str(publication.default_output(ROOT)))
+    ap.add_argument("--port", type=int, default=publication.port_for(HOME))
+    ap.add_argument("--outdir", default=str(publication.default_output(HOME)))
     ap.add_argument("--host", default="127.0.0.1")
     args = ap.parse_args()
+    try:
+        publication.check_destination(ROOT, HOME, args.outdir)
+    except ValueError as exc:
+        ap.error(str(exc))
     if args.host not in ("127.0.0.1", "localhost"):
         print("安全限制：只允许监听 127.0.0.1", file=sys.stderr)
         return 2

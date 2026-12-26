@@ -11,7 +11,9 @@
 
 用法:
     python run_daily.py                    # 抓取 + 渲染 + 差异（每日任务用这个）
-    python run_daily.py --no-fetch         # 用上一次抓取结果重渲染（补完注解后用）
+    python run_daily.py --no-fetch         # 复用原榜，同日可补采
+    python run_daily.py --check-home       # 只读检查 GITHUB_DAILY_HOME
+    python run_daily.py --require-home     # 双库定时任务，漏配时拒绝运行
     python run_daily.py --offline          # 只用本批缓存，不联网，不启动服务
     python run_daily.py --only-diff        # 只打印最近一次差异，不抓取不渲染
 
@@ -48,7 +50,6 @@ WORKSPACE = ROOT.parent                             # 工作区
 RENDER = ROOT / "render"                            # 我们自己的渲染层（上游分支，可自由改）
 LEGACY_SKILL = WORKSPACE / "github-trending-daily"  # 上游原始副本，只作参考
 VENDOR = ROOT / "vendor"                            # 内置最小 bs4（本机装不了 bs4）
-DATA = ROOT / "data"
 sys.path.insert(0, str(VENDOR))
 sys.path.insert(0, str(RENDER))
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -60,8 +61,10 @@ import watch_tracking  # noqa: E402
 import candidate_trial  # noqa: E402
 
 # 每日 HTML 的对外输出目录（可用 --outdir 或环境变量 GITHUB_DAILY_OUTDIR 覆盖）
-INSTANCE = publication.identity(ROOT)
-DEFAULT_OUTDIR = publication.default_output(ROOT)
+HOME = publication.runtime_home(ROOT)
+DATA = HOME / "data"
+INSTANCE = publication.identity(HOME)
+DEFAULT_OUTDIR = publication.default_output(HOME)
 
 PERIOD_CN = {"daily": "今日", "weekly": "本周", "monthly": "本月"}
 PERIODS = ("daily", "weekly", "monthly")
@@ -488,7 +491,7 @@ GITHUB_API = "https://api.github.com"
 
 
 SERVER_FILE = ROOT / "scripts" / "local_server.py"
-SERVER_PORT = publication.port_for(ROOT)
+SERVER_PORT = publication.port_for(HOME)
 
 
 SERVER_LABEL = {
@@ -509,6 +512,7 @@ def _server_ping(port=SERVER_PORT, timeout=0.8):
             hello = json.loads(resp.read().decode("utf-8"))
             return (hello.get("ok") is True and hello.get("api") == publication.API_VERSION
                     and hello.get("offline_rebuild") is True
+                    and (HOME == ROOT or hello.get("split_home") is True)
                     and hello.get("instance") == INSTANCE)
     except Exception:
         return False
@@ -532,6 +536,7 @@ def _service_outdir(log):
         marker = root / ".github-daily-owner"
         if (root.is_absolute() and root.resolve() == root and not marker.is_symlink()
                 and marker.read_text(encoding="ascii").strip() == INSTANCE):
+            publication.check_destination(ROOT, HOME, root)
             return root
     except (OSError, ValueError, TypeError, RuntimeError):
         pass
@@ -1304,7 +1309,28 @@ def main():
     ap.add_argument("--r2-report", action="store_true", help="查看最近 10 个发布日的 R2 本地计数")
     ap.add_argument("--no-server", action="store_true",
                     help="不检查/不自动启动本地按钮服务")
+    ap.add_argument("--require-home", action="store_true", help="定时任务保护，必须指定 GITHUB_DAILY_HOME")
+    ap.add_argument("--check-home", action="store_true", help="只读检查独立数据目录、当前名单和输出位置")
     args = ap.parse_args()
+    if (args.require_home or args.check_home) and HOME == ROOT:
+        ap.error("请先设置 GITHUB_DAILY_HOME，任务没有执行")
+    try:
+        publication.check_destination(ROOT, HOME, args.outdir)
+        if args.sync_export and args.sync_export != "-":
+            publication.check_destination(ROOT, HOME, args.sync_export)
+        if args.check_home:
+            if any(value != ap.get_default(key) for key, value in vars(args).items()
+                   if key not in ("check_home", "require_home", "outdir")):
+                ap.error("--check-home 请单独运行")
+            if any(DATA.glob(".daily-publish-*.tmp/pending.json")):
+                raise ValueError("有未完成的发布，请先核对恢复记录")
+            snap, _, _ = list_state.inspect_lists(DATA)
+            print(json.dumps({"data": str(DATA), "instance": INSTANCE, "revision": snap["revision"],
+                              "outdir": str(Path(args.outdir).expanduser().resolve()), "port": SERVER_PORT},
+                             ensure_ascii=False))
+            return 0
+    except (OSError, ValueError, list_state.StateError) as exc:
+        ap.error(str(exc))
 
     fields = ("note", "note_date", "changes", "changes_date")
     args.watch_updates = {k: getattr(args, k) for k in fields if getattr(args, k) is not None}
@@ -1351,7 +1377,7 @@ def _run_commands(args):
             if args.sync_export == "-":
                 print(json.dumps(packet, ensure_ascii=False, indent=2))
             else:
-                target = Path(args.sync_export)
+                target = Path(args.sync_export).expanduser()
                 if target.exists():
                     raise ValueError("导出目标已存在，请使用新文件名")
                 _dump(target, packet)
@@ -1806,8 +1832,7 @@ def _publish(tx, args, raw, prev_at, raw_diff, view, muted, exit_code, excluded)
     if publish_note:
         print(publish_note)
     if miss:
-        print("待补注解 %d 个，补完 data/annotations.json 后执行："
-              "python scripts/run_daily.py --no-fetch" % len(miss))
+        print("待补注解 %d 个，补完 %s 后在同一环境用 --offline 重绘" % (len(miss), DATA / "annotations.json"))
     return exit_code
 
 

@@ -2,7 +2,9 @@
 
 把 GitHub Trending 日榜、周榜、月榜整理成中文 HTML 日报。个人版对比上次成功抓取的榜单，展示关注动态和 8 个拓展来源。分享版只保留公开三榜。
 
-## 快速开始
+## 快速开始（单目录）
+
+使用独立数据仓库的任务请先看 [DSH 双库运行](#dsh-双库运行) 和[变更记录](CHANGELOG.md)。
 
 在仓库根目录使用 Python 3.10 或更高版本运行以下命令。依赖只需安装一次。
 
@@ -20,6 +22,31 @@ python github-daily/scripts/run_daily.py
 | 查看上一次差异 | `python github-daily/scripts/run_daily.py --only-diff` |
 
 日常生成无需运行回归。修改代码时，可按需选择[测试命令](github-daily/README.md#测试)。
+
+## DSH 双库运行
+
+**已有定时任务先读本节。** 程序、依赖和测试在本仓库的 `github-daily/`。个人配置、名单、历史、中文注解和生成物留在仓库外的独立数据项目。两个目录并列放置，避免嵌套、联接和把数据复制进程序库。[查看本版改动及升级注意事项](CHANGELOG.md)。
+
+1. 保留现有任务与执行时间。先确认待同步操作，停止旧的本机按钮服务，备份原有数据。仅在工作区干净时用 `git pull --ff-only` 更新程序库，安装依赖。上游参考目录 `github-trending-daily/` 不是执行入口。
+2. 将任务入口改成公开程序项目的 `scripts/run_daily.py`。在每次调用的同一进程环境中设置 `GITHUB_DAILY_HOME`，值为**含 data/ 的目录**的绝对路径。保留原来明确配置的输出目录。不要使用全局环境变量去绑定多份副本。
+3. 先在有历史数据的副本中验收，再更新旧的合并仓库。旧仓库一旦移除脚本，旧的相对路径将无法启动。只需更新已有任务，不要新建第二个同一时段的任务。
+
+以下 PowerShell 示例从本仓库根目录运行，假设相邻的数据目录名为 `personal-state`。按实际位置替换，所有命令用同一 Python 环境。
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$env:GITHUB_DAILY_HOME = (Resolve-Path -LiteralPath '../personal-state').Path
+Set-Location -LiteralPath './github-daily'
+python -B -X utf8 scripts/run_daily.py --check-home
+if ($LASTEXITCODE -ne 0) { throw '数据目录检查失败，已停止' }
+python -B -X utf8 scripts/run_daily.py --require-home
+if ($LASTEXITCODE -ne 0) { throw '日报生成失败，检查本次状态' }
+```
+
+- `--check-home` 是只读检查。分别核对输出的 `data`、`outdir`、`instance` 和 `port`。`--require-home` 可避免调度器遗失变量后误用空名单。无此变量的普通单目录用法仍然受支持。
+- 当期摘要和中文注解写入数据项目的 `data/`。按[注解步骤](github-daily/README.md#中文注解与可选调度)补写后，在同一环境执行 `python -B -X utf8 scripts/run_daily.py --require-home --offline`。仅在当天需要补采时使用 `--no-fetch`。
+- 在同一环境执行 `python -B -X utf8 tests/selftest_output.py` 验收成品。它只检查现有成品，无需每天跑开发回归。检查 `data/run_status.json` 的本次 `last_attempt.result` 为 `success`、`data_at` 对应本次抓取，且 `last_success.stage` 为 `published`、`outputs.outdir_ok` 为真。`workspace_only` 表示外部目录未更新，不能把旧文件当作本期成品。
+- 不要在调度过程中自动提交程序库，也不要在公开仓库粘贴个人 HTML、名单、运行日志或同步包。确需分享时仅用本次生成的 `.share.html`。
 
 ## 目录
 
@@ -44,7 +71,7 @@ github-trending-daily/                上游原始副本（只作参考，运行
 
 ## 输出与升级
 
-默认输出目录为 `~/Desktop/日报/github/<项目目录名>-<实例标识前8位>`，可用 `--outdir` 或 `GITHUB_DAILY_OUTDIR` 指定独立目录。每个副本按绝对路径分配实例、默认端口和输出目录。程序拒绝覆盖其他实例的日报。
+默认输出目录为 `~/Desktop/日报/github/<项目目录名>-<实例标识前8位>`，可用 `--outdir` 或 `GITHUB_DAILY_OUTDIR` 指定独立目录。双库模式按数据根目录分配实例、默认端口和输出目录。程序拒绝覆盖其他实例的日报。
 
 - 个人版位于 `github-daily/data/latest.html` 及输出目录的 `<日期>.html`。点击「打开本机交互页」可直接保存选择。文件页操作需要在交互页核对并确认。
 - 对外只分享新生成的 `<日期>.share.html`，工作区副本位于 `github-daily/data/share/<日期>.html`。其中只保留公开三榜。历史 HTML 可能内嵌完整个人名单，升级不会自动重写它们。

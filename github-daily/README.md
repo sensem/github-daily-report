@@ -4,7 +4,17 @@
 
 **工作目录**　在公开仓库先执行 `cd github-daily`。独立副本直接进入含有 `scripts/`、`render/`、`tests/` 的项目根目录。下文命令均在这个目录执行。公开仓库的 `../github-trending-daily/` 只作上游参考。
 
-## 第一次运行
+## 数据位置和 DSH
+
+使用双库时，按[迁移和定时任务步骤](../README.md#dsh-双库运行)设置环境，再执行本页命令。拉取前请阅读[改动事项](../CHANGELOG.md)。普通单目录用户可直接按下一节运行。
+
+- 下文的 `scripts/`、`render/`、`vendor/`、`tests/` 始终相对本程序目录。`data/` 在双库模式下指 `GITHUB_DAILY_HOME` 下的目录。未配置时默认与程序同级。
+- `GITHUB_DAILY_HOME` 要用程序库之外的绝对路径，根目录下应已有 `data/`。不要指向 `data/` 本身。显式空值、相对路径、错误目录会中止运行。
+- 执行 `python -B -X utf8 scripts/run_daily.py --check-home` 可只读核对绑定，定时生成和重绘时加 `--require-home`。新终端、独立补采、服务启动和交付自检都需重新传入同一个环境。页面复制出的命令也要在该环境中执行。
+- `--outdir` 只选外部成品目录，不改变输入和历史。双库场景请把外部输出放在两个仓库之外。仅当前实例可更新已标记的输出目录。
+- DSH 先运行正式生成命令，补齐本期导读与注解，再用 `--offline` 重绘，确认交付状态与本次批次一致。无需在定时任务中安装依赖或运行回归。
+
+## 第一次运行（单目录）
 
 使用 Python 3.10 或更高版本。安装依赖后运行生成命令。
 
@@ -196,7 +206,7 @@ python scripts/local_server.py
 | 本地历史快照（不联网） | 上次上榜日期、距今天数、期间星数变化 |
 | GitHub API（失败可降级） | 最近推送时间、自上次成功核实以来的提交数与前 15 条标题、最新 release（含版本说明正文）、是否归档、issue 数 |
 
-API 优先用环境变量 `GITHUB_TOKEN` / `GH_TOKEN`；没设的时候自动读本目录下 `<项目>/.github-token-write.txt`（gitignore）里的 token。都没有就退回匿名额度（60 次/小时），撞限流时区块里标「更新详情获取失败」，仍显示本地事实。同批重绘复用完整核实的结果。允许联网时，未核实项可以重试。
+API 优先用环境变量 `GITHUB_TOKEN` / `GH_TOKEN`；没设的时候自动读数据根目录下的 `.github-token-write.txt`（gitignore）里的 token。都没有就退回匿名额度（60 次/小时），撞限流时区块里标「更新详情获取失败」，仍显示本地事实。同批重绘复用完整核实的结果。允许联网时，未核实项可以重试。
 
 ### 建议说明与「这段时间更新了什么」
 
@@ -208,20 +218,20 @@ python scripts/run_daily.py --offline --update-watch demo/tool --note "本期值
 
 命令持有名单锁，只更新传入的字段。日期使用 `YYYY-MM-DD`，可传空字符串主动清空字段。原有日报会根据缓存重绘，尚无快照时只保存说明。自定义输出目录的副本请带上相同的 `--outdir` 或设置 `GITHUB_DAILY_OUTDIR`。
 
-`watchlist.json` 中的兼容视图示例如下。
+`watchlist.json` 的兼容视图片段示例（虚构项目，省略内部字段）。
 
 ```json
-{"repos": {"mvanhorn/last30days-skill": {
+{"repos": {"demo/tool": {
   "since": "2026-11-17",
-  "note": "3 天涨 1,915 星、22 次提交，版本从 v4.3.2 跳到 v4.6.0；有实质迭代，值得看版本说明。",
+  "note": "本期值得复核兼容性。",
   "note_date": "2026-11-23",
-  "changes": "v4.6.0 补齐了 TikTok 和 Instagram 的评论抓取：只对报告里保留下来的帖子花评论额度……",
+  "changes": "新增导出选项。",
   "changes_date": "2026-11-23"
 }}}
 ```
 
 - `note`（1–2 句）：有没有重大更新、值不值得看
-- `changes`（2–3 句）：**这段时间到底改了什么**，风格与豆腐块的简介一致；只在窗口内确实发了新版本时才写
+- `changes`（2–3 句）：**这段时间到底改了什么**，风格与豆腐块的简介一致；只在窗口内核实到新版本或新提交后写
 - 日期字段不是当天时，报告里会标「（写于 X，今日未复核）」
 
 没写本期 `changes` 时，只有**本次核实到、且晚于上次基线的正式新版本**才从版本说明正文挑最多 3 条要点作为摘录；安装步骤、往期说明、同一版本的反复出现和只涨星都不算更新证据。细则见下文 R3。
@@ -473,7 +483,7 @@ python -B -X utf8 tests/test_reliability.py -v
 python -B -X utf8 tests/test_recovery.py -v
 python -B -X utf8 tests/selftest_browser.py -v
 
-# 检查个人版与静态分享版。路径为包含 data/ 的完整项目根目录
+# 检查个人版与静态分享版。--project 指程序根目录，双库沿用同一个 GITHUB_DAILY_HOME
 python -B -X utf8 tests/selftest_output.py --project .
 ```
 
@@ -482,4 +492,4 @@ python -B -X utf8 tests/selftest_output.py --project .
 
 正式回归覆盖同仓连续操作、暂存队列分批确认、其他标签页并发修改、两台设备乱序导入、备份恢复、补查期间版本撤回和日内多次出榜。组合场景包括两台设备先后导入不同版本，在项目暂时掉榜时离线重绘，再核对次日回榜时的名单、备注与累计次数。
 
-`selftest_output.py` 省略 `--project` 时使用脚本所在项目。验证旧版本数据时，先把代码和数据复制到临时目录，在副本中用 `--offline --outdir <临时输出目录>` 重绘，避免改动源目录。
+`selftest_output.py` 省略 `--project` 时使用脚本所在程序项目。验证副本前将 `GITHUB_DAILY_HOME` 设为副本数据根目录，单目录测试则清除此变量。验证旧版本数据时，先把代码和数据复制到临时目录，在副本中用 `--offline --outdir <临时输出目录>` 重绘，避免改动源目录。

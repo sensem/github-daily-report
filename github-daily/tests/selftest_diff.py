@@ -5,9 +5,11 @@
 用法: python tests/selftest_diff.py
 """
 
+import os
 import sys
 from pathlib import Path
 
+os.environ.pop("GITHUB_DAILY_HOME", None)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import run_daily as rd  # noqa: E402
 

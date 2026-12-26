@@ -480,20 +480,28 @@ def collect(snap, blocked=None, token="", muted=None, *, previous=None):
 
 
 def main():
+    import os
+    import pathlib
+    import publication
+
+    root = pathlib.Path(__file__).resolve().parents[1]
+    home = publication.runtime_home(root)
+    data = home / "data" if home != root else pathlib.Path("data")
     ap = argparse.ArgumentParser(description="收集拓展发现模块")
-    ap.add_argument("--snap", default="data/last_raw.json", help="抓取结果 JSON")
+    ap.add_argument("--snap", default=str(data / "last_raw.json"), help="抓取结果 JSON")
     ap.add_argument("--muted", help=argparse.SUPPRESS)
     ap.add_argument("--blocked", help=argparse.SUPPRESS)
-    ap.add_argument("--out", default="data/discover.json")
+    ap.add_argument("--out", default=str(data / "discover.json"))
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--force", action="store_true")
     mode.add_argument("--retry-failed", action="store_true", help="仅补采同批失败来源和不完整的旧候选池")
     args = ap.parse_args()
 
-    import os
-    import pathlib
-
-    out = pathlib.Path(args.out)
+    out = pathlib.Path(args.out).expanduser()
+    try:
+        publication.check_destination(root, home, out)
+    except ValueError as exc:
+        ap.error(str(exc))
     snap = {}
     if os.path.exists(args.snap):
         snap = json.loads(pathlib.Path(args.snap).read_text(encoding="utf-8-sig"))

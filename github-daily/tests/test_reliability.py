@@ -35,7 +35,7 @@ class Project(unittest.TestCase):
         env = patch.dict(os.environ, {"PYTHONDONTWRITEBYTECODE": "1", "NO_PROXY": "127.0.0.1,localhost"})
         env.start()
         self.addCleanup(env.stop)
-        for key in ("GITHUB_DAILY_OUTDIR", "GITHUB_DAILY_SERVER_PORT", "GITHUB_DAILY_R2_REFILL",
+        for key in ("GITHUB_DAILY_HOME", "GITHUB_DAILY_OUTDIR", "GITHUB_DAILY_SERVER_PORT", "GITHUB_DAILY_R2_REFILL",
                     "GITHUB_TOKEN", "GH_TOKEN"):
             os.environ.pop(key, None)
         self.temp, self.project = t.make_project()
@@ -69,6 +69,32 @@ class Project(unittest.TestCase):
 
 
 class Publishing(Project):
+    def test_split_home_routes_redraw_and_rejects_unsafe_paths(self):
+        self.ok()
+        original = files(self.data)
+        home = self.temp / "private home"
+        shutil.copytree(self.data, home / "data")
+
+        def run(*args, root=home):
+            env = dict(os.environ)
+            if root is not None:
+                env["GITHUB_DAILY_HOME"] = str(root)
+            return subprocess.run([sys.executable, "-B", str(self.project / "scripts/run_daily.py"),
+                                   "--require-home", *args], cwd=self.temp, env=env, capture_output=True)
+
+        checked = run("--check-home")
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.assertEqual(Path(json.loads(checked.stdout)["data"]), (home / "data").resolve())
+        for bad in (None, "relative", home / "missing", self.project):
+            self.assertNotEqual(run("--watch", "demo/z", root=bad).returncode, 0)
+        self.assertNotEqual(run("--block", "demo/x", "--outdir", str(self.project / "out")).returncode, 0)
+        self.assertEqual(files(home / "data"), original)
+        self.assertEqual(run("--offline", "--block", "demo/x", "--outdir", str(self.temp / "external")).returncode, 0)
+        ctx = read(home / "data/render_context.json")
+        self.assertEqual(ctx["blacklist"], ["demo/x"])
+        self.assertEqual(ctx["instance"], self.rd.publication.identity(home))
+        self.assertEqual(files(self.data), original)
+
     def test_no_effective_sync_base_without_export(self):
         proc = subprocess.run([sys.executable, "-B", "-X", "utf8", "scripts/run_daily.py",
                                "--sync-base", "invalid.json", "--no-server"],

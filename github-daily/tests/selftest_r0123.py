@@ -26,6 +26,8 @@ from pathlib import Path
 
 REAL = Path(__file__).resolve().parents[1]
 SCRIPTS = REAL / "scripts"
+# 包括依赖本夹具的浏览器、可靠性和恢复测试，均不得继承运行中的个人数据目录。
+os.environ.pop("GITHUB_DAILY_HOME", None)
 sys.path.insert(0, str(SCRIPTS))
 import state_store as lists  # noqa: E402
 import candidate_trial as ct  # noqa: E402
